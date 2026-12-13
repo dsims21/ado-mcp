@@ -7,7 +7,9 @@ import os
 import re
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
+from datetime import date, datetime
 from typing import Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 # Azure DevOps organization names: alphanumeric start, up to 128 chars of [A-Za-z0-9._-], no ".."
 ORG_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -20,6 +22,7 @@ class RequestADOContext:
     org: Optional[str] = None
     pat: Optional[str] = None
     default_assigned_to: Optional[str] = None
+    timezone: Optional[str] = None
 
 
 _REQUEST_ADO_CONTEXT: ContextVar[Optional[RequestADOContext]] = ContextVar(
@@ -52,6 +55,58 @@ def validate_org_name(org: str) -> str:
             "a letter or digit and containing only letters, digits, '.', '_', or '-'."
         )
     return cleaned
+
+
+def validate_timezone(tz: str) -> str:
+    """Validates an IANA timezone identifier (e.g. 'America/Los_Angeles', 'UTC')."""
+    cleaned = tz.strip()
+    if not cleaned:
+        raise ValueError("Timezone must be a non-empty IANA timezone name (e.g., 'America/Los_Angeles').")
+    try:
+        ZoneInfo(cleaned)
+    except (ZoneInfoNotFoundError, KeyError, ValueError) as exc:
+        raise ValueError(
+            f"Invalid IANA timezone '{cleaned}'. Example valid values: 'America/Los_Angeles', 'America/New_York', 'UTC'."
+        ) from exc
+    return cleaned
+
+
+def resolve_timezone(explicit: Optional[str] = None) -> Optional[str]:
+    """
+    Resolves the effective IANA timezone name for date calculations.
+
+    Precedence:
+      1. Explicit tool argument (`timezone`)
+      2. Per-request HTTP context (`X-ADO-Timezone` header)
+      3. Server environment variable (`ADO_TIMEZONE`)
+      4. None (falls back to system local date)
+    """
+    if explicit is not None and explicit.strip():
+        return validate_timezone(explicit)
+    ctx = _REQUEST_ADO_CONTEXT.get()
+    if ctx and ctx.timezone:
+        return validate_timezone(ctx.timezone)
+    env_tz = os.environ.get("ADO_TIMEZONE", "").strip()
+    if env_tz:
+        return validate_timezone(env_tz)
+    return None
+
+
+def resolve_today(
+    timezone: Optional[str] = None,
+    *,
+    now_utc: Optional[datetime] = None,
+) -> date:
+    """Returns today's calendar date in the caller's or server's configured IANA timezone."""
+    tz_name = resolve_timezone(timezone)
+    if tz_name:
+        tz = ZoneInfo(tz_name)
+        if now_utc is not None:
+            return now_utc.astimezone(tz).date()
+        return datetime.now(tz).date()
+    if now_utc is not None:
+        return now_utc.date()
+    return date.today()
 
 
 def resolve_ado_config() -> tuple[str, str]:

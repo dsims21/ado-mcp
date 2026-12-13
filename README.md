@@ -9,20 +9,20 @@ Supports both **Streamable HTTP** (for multi-tenant or self-hosted remote deploy
 ## Tools Exposed
 
 ### Read & Discovery
-* `ado_list_projects()` — Lists accessible projects in the caller's Azure DevOps organization.
-* `ado_get_board_state(projects, include_done=False, include_descriptions=False)` — Reads work items, assignees, hours, priority, due/target dates, tags, Sunday–Saturday iteration schedules (`past`/`current`/`future`), dependency links, and a sorted `upcoming_deadlines` list.
-* `ado_get_work_item(project, work_item_id, include_comments=True)` — Fetches full item details, assignee, description, acceptance criteria, relations, and discussion comments.
+* `ado_list_projects()` — Lists all accessible projects in the caller's Azure DevOps organization (following continuation tokens).
+* `ado_get_board_state(projects, include_done=False, include_descriptions=False, timezone=None)` — Reads work items, assignees, hours, priority, due/target dates, tags, Sunday–Saturday iteration schedules (`past`/`current`/`future`, including nested iterations), dependency links, and a sorted `upcoming_deadlines` list.
+* `ado_get_work_item(project, work_item_id, include_comments=True)` — Fetches full item details, assignee, description, acceptance criteria, relations, and discussion comments (surfacing `comments_error` if comment retrieval fails).
 
 ### Agile Day-to-Day Management
 * `ado_create_work_item(...)` — Creates any work item type (`Epic`, `Feature`, `User Story`, `Issue`, `Task`) with optional hours, dates, priority, tags, `assigned_to` (unassigned by default), parent, and dependency links.
 * `ado_update_work_item(...)` — Updates fields, state, priority/`stack_rank`, dates, tags, `assigned_to` (pass `""` to unassign), parent (safely replacing any prior parent), or predecessor/successor links.
 * `ado_complete_work_item(project, work_item_id, completed_work=None, comment=None, done_state=None)` — Auto-detects the project's canonical completion state (`Closed` / `Done`), zeroes `RemainingWork`, logs `CompletedWork`, and appends an optional closing comment.
-* `ado_split_work_item(project, parent_work_item_id, subtasks, chain_sequentially=False, assigned_to=None, ...)` — Breaks a large Epic/Feature/User Story/Task into smaller child Tasks (optionally chaining them sequentially with Predecessor/Successor dependencies).
+* `ado_split_work_item(project, parent_work_item_id, subtasks, chain_sequentially=False, assigned_to=None, ...)` — Validates all subtasks upfront and breaks a large Epic/Feature/User Story/Task into smaller child Tasks (optionally chaining them sequentially with Predecessor/Successor dependencies).
 * `ado_add_comment(project, work_item_id, text)` — Appends a progress note or update to discussion history.
 
 ### Capacity-Aware Weekly Rebalancer
-* `ado_preview_rebalance(weekly_caps, mutations=None, global_weekly_limit=None, start_iteration=None)` — Simulates creating, updating, closing, reordering, or re-parenting items; packs open Tasks into current/future Sunday–Saturday iterations within each project's weekly hour cap; flags deadline risks; and caches a tenant-scoped `plan_id`.
-* `ado_commit_update_set(plan_id)` — Commits a staged plan (verified against the caller's tenant fingerprint) to Azure DevOps, creating missing iterations, creating items in hierarchy order, wiring dependencies, safely re-parenting, and patching fields/states.
+* `ado_preview_rebalance(weekly_caps, mutations=None, global_weekly_limit=None, start_iteration=None, timezone=None)` — Simulates creating, updating, closing, reordering, or re-parenting items; packs open Tasks into current/future Sunday–Saturday iterations within each project's weekly hour cap; flags deadline and capacity risks; and caches a tenant-scoped `plan_id`.
+* `ado_commit_update_set(plan_id)` — Commits a staged plan (verified against the caller's tenant fingerprint) to Azure DevOps, creating missing iterations with preview-exact dates, creating items in parent-before-child topological order, wiring dependencies, safely re-parenting, and patching fields/states. Partial failures retain the plan with checkpointed progress so retrying skips already-completed writes without duplicating items.
 
 ---
 
@@ -43,10 +43,10 @@ Claude Custom Connectors support encrypted request headers from a pre-approved s
      * **Header name:** `X-API-Key`
      * **Header value:** `<your-ADO-PAT>`
 3. *(Optional)* **Set your personal defaults in Claude Preferences or Project Instructions:**
-   Because the server intentionally stores no personal defaults, tell Claude your preferred owner and weekly hour budget in **Settings → Personal Preferences** (or a Claude Project's instructions), for example:
-   > *"When creating Azure DevOps work items, set `assigned_to` to `Alex Rivera <alex@example.com>`. When rebalancing sprints, cap my weekly budget at 15 hours."*
+   Because the server intentionally stores no personal defaults, tell Claude your preferred owner, timezone, and weekly hour budget in **Settings → Personal Preferences** (or a Claude Project's instructions), for example:
+   > *"When creating Azure DevOps work items, set `assigned_to` to `Alex Rivera <alex@example.com>`. Use `timezone="America/Los_Angeles"` when checking my board or rebalancing sprints, and cap my weekly budget at 15 hours."*
 
-   If omitted, new work items are created unassigned and rebalancing uses whatever `weekly_caps` you request.
+   If omitted, new work items are created unassigned, dates fall back to `X-ADO-Timezone` / `ADO_TIMEZONE` / server local time, and rebalancing uses whatever `weekly_caps` you request.
 
 ### Connecting from Claude Code CLI
 
@@ -56,7 +56,8 @@ Claude Code supports both the `/orgs/<org>/mcp` path and optional `X-ADO-*` head
 claude mcp add --transport http ado-organizer https://mcp.example.com/orgs/<your-ado-org>/mcp \
   --header "Authorization: Bearer <server-invite-token>" \
   --header "X-API-Key: <your-ADO-PAT>" \
-  --header "X-ADO-Assigned-To: Alex Rivera <alex@example.com>"
+  --header "X-ADO-Assigned-To: Alex Rivera <alex@example.com>" \
+  --header "X-ADO-Timezone: America/Los_Angeles"
 ```
 
 *(You can also target `https://mcp.example.com/mcp` and pass `--header "X-ADO-Org: <your-ado-org>"` instead of putting the org in the URL.)*

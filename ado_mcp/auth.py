@@ -16,6 +16,7 @@ from ado_mcp.context import (
     reset_request_context,
     set_request_context,
     validate_org_name,
+    validate_timezone,
 )
 
 FORBIDDEN_QUERY_SECRET_KEYS = frozenset(
@@ -168,6 +169,7 @@ class MultiTenantMCPMiddleware:
         x_ado_pat = headers.get("x-ado-pat", "").strip()
         x_ado_org_raw = headers.get("x-ado-org", "").strip()
         x_ado_assigned_to = headers.get("x-ado-assigned-to", "").strip() or None
+        x_ado_timezone_raw = headers.get("x-ado-timezone", "").strip()
 
         request_pat: str | None = None
         if self.require_server_token:
@@ -222,10 +224,20 @@ class MultiTenantMCPMiddleware:
                 await response(scope, receive, send)
                 return
 
+        request_timezone: str | None = None
+        if x_ado_timezone_raw:
+            try:
+                request_timezone = validate_timezone(x_ado_timezone_raw)
+            except ValueError as exc:
+                response = JSONResponse({"error": str(exc)}, status_code=400)
+                await response(scope, receive, send)
+                return
+
         ctx = RequestADOContext(
             org=request_org,
             pat=request_pat,
             default_assigned_to=x_ado_assigned_to,
+            timezone=request_timezone,
         )
         ctx_token = set_request_context(ctx)
         try:

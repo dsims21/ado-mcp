@@ -7,28 +7,36 @@ import json
 import os
 import stat
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List
 
 import httpx
 import pytest
+from mcp.server.mcpserver.exceptions import ToolError
 from starlette.testclient import TestClient
 
 from ado_mcp.ado_client import (
+    ADOError,
     DEPENDENCY_PRED_REL,
     DEPENDENCY_SUCC_REL,
     HIERARCHY_PARENT_REL,
     create_work_item,
     current_or_previous_sunday,
+    ensure_iteration_exists,
+    get_completed_state_for_type,
+    get_iteration_nodes,
     hydrate_work_item,
+    list_projects,
     patch_work_item,
+    subscribe_team_to_iteration,
 )
 from ado_mcp.auth import parse_auth_tokens
 from ado_mcp.context import (
     RequestADOContext,
     compute_tenant_fingerprint,
     reset_request_context,
+    resolve_today,
     set_request_context,
     validate_org_name,
 )
@@ -36,6 +44,8 @@ from ado_mcp.rebalancer import PlanStore, commit_update_set, preview_rebalance
 from ado_mcp.server import (
     ado_complete_work_item,
     ado_create_work_item,
+    ado_get_board_state,
+    ado_get_work_item,
     ado_split_work_item,
     ado_update_work_item,
     create_http_app,
@@ -799,3 +809,705 @@ def test_pat_only_mode_without_server_token(monkeypatch: pytest.MonkeyPatch) -> 
         )
         assert r_ok.status_code == 200
         assert "Direct-org-gamma-direct-pat-999" in r_ok.text
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for validated bug report fixes (#1-#12, Low #1/#3/#4/#5)
+# ---------------------------------------------------------------------------
+
+
+def _extract_plan_id(diff: str) -> str:
+    line = [ln for ln in diff.splitlines() if ln.startswith("Staged Plan ID:")][0]
+    return line.split(":", 1)[1].strip()
+
+
+def test_commit_failure_retains_plan_and_retries_without_duplicating(tmp_path: Path) -> None:
+    """Bug #1: Failed commit retains checkpointed plan; retry skips already-created items."""
+    store = PlanStore(str(tmp_path / "retry_plans.json"))
+    created_titles: List[str] = []
+    fail_second_create = True
+    next_id = 200
+
+    nodes = {
+        "children": [
+            {
+                "name": "Iteration 1",
+                "identifier": "id-1",
+                "attributes": {
+                    "startDate": "2026-12-06T00:00:00Z",
+                    "finishDate": "2026-12-12T00:00:00Z",
+                },
+            }
+        ]
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal next_id, fail_second_create
+        url = str(request.url)
+        body = json.loads(request.content.decode("utf-8")) if request.content else None
+
+        if request.method == "POST" and "/wit/wiql" in url:
+            return httpx.Response(200, json={"workItems": []})
+        if request.method == "GET" and "/classificationnodes/Iterations" in url:
+            return httpx.Response(200, json=nodes)
+        if request.method == "POST" and "/teamsettings/iterations" in url:
+            return httpx.Response(200, json={})
+        if request.method == "POST" and "/wit/workitems/$" in url:
+            title = next(op["value"] for op in body if op["path"] == "/fields/System.Title")
+            if title == "Task B" and fail_second_create:
+                fail_second_create = False
+                return httpx.Response(500, json={"message": "Transient ADO outage"})
+            next_id += 1
+            created_titles.append(title)
+            return httpx.Response(200, json={"id": next_id, "fields": {"System.Title": title}})
+        if request.method == "GET" and "/wit/workitems/" in url:
+            wid = int(url.split("/wit/workitems/")[1].split("?")[0])
+            return httpx.Response(200, json=_make_raw_item(wid, "Existing"))
+        if request.method == "PATCH" and "/wit/workitems/" in url:
+            return httpx.Response(200, json={"id": 201, "fields": {}})
+        return httpx.Response(404, json={"message": f"Unhandled {request.method} {url}"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        diff = preview_rebalance(
+            client,
+            weekly_caps={"SampleProject": 10.0},
+            mutations=[
+                {"action": "create_task", "project": "SampleProject", "temp_id": "T_A", "title": "Task A", "remaining_work": 2.0},
+                {"action": "create_task", "project": "SampleProject", "temp_id": "T_B", "title": "Task B", "remaining_work": 2.0, "after_refs": ["T_A"]},
+            ],
+            plan_store=store,
+            today=date(2026, 12, 10),
+        )
+        plan_id = _extract_plan_id(diff)
+
+        # First commit fails on Task B, must retain plan with Task A checkpointed
+        first_out = commit_update_set(client, plan_id, plan_store=store)
+        assert "Errors encountered:" in first_out
+        assert "checkpointed" in first_out
+        tenant_key = compute_tenant_fingerprint("testorg", "fake-pat-token")
+        assert store.get(plan_id, tenant_key=tenant_key) is not None
+        assert created_titles == ["Task A"]
+
+        # Retry succeeds without duplicating Task A and deletes plan upon clean completion
+        retry_out = commit_update_set(client, plan_id, plan_store=store)
+        assert "All updates committed cleanly" in retry_out
+        assert "[SKIPPED - ALREADY CREATED]" in retry_out
+        assert created_titles == ["Task A", "Task B"]
+        assert store.get(plan_id, tenant_key=tenant_key) is None
+
+
+def test_same_level_new_parents_created_in_topological_order(tmp_path: Path) -> None:
+    """Bug #2: Same-level parents (Feature->Feature, Task->Task) are created parent-first with real links."""
+    store = PlanStore(str(tmp_path / "topo_plans.json"))
+    created_log: List[tuple[str, str | None]] = []
+    next_id = 300
+
+    nodes = {
+        "children": [
+            {
+                "name": "Iteration 1",
+                "identifier": "id-1",
+                "attributes": {
+                    "startDate": "2026-12-06T00:00:00Z",
+                    "finishDate": "2026-12-12T00:00:00Z",
+                },
+            }
+        ]
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal next_id
+        url = str(request.url)
+        body = json.loads(request.content.decode("utf-8")) if request.content else None
+
+        if request.method == "POST" and "/wit/wiql" in url:
+            return httpx.Response(200, json={"workItems": []})
+        if request.method == "GET" and "/classificationnodes/Iterations" in url:
+            return httpx.Response(200, json=nodes)
+        if request.method == "POST" and "/teamsettings/iterations" in url:
+            return httpx.Response(200, json={})
+        if request.method == "POST" and "/wit/workitems/$" in url:
+            next_id += 1
+            title = next(op["value"] for op in body if op["path"] == "/fields/System.Title")
+            parent_url = next(
+                (
+                    op["value"]["url"]
+                    for op in body
+                    if op.get("path") == "/relations/-"
+                    and op.get("value", {}).get("rel") == HIERARCHY_PARENT_REL
+                ),
+                None,
+            )
+            created_log.append((title, parent_url))
+            return httpx.Response(200, json={"id": next_id, "fields": {}})
+        return httpx.Response(404, json={"message": f"Unhandled {request.method} {url}"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        # Deliberately put child BEFORE parent in mutations list at same hierarchy level
+        diff = preview_rebalance(
+            client,
+            weekly_caps={"SampleProject": 10.0},
+            mutations=[
+                {"action": "create_feature", "project": "SampleProject", "temp_id": "FEAT_CHILD", "title": "Child Feature", "parent_ref": "FEAT_PARENT"},
+                {"action": "create_feature", "project": "SampleProject", "temp_id": "FEAT_PARENT", "title": "Parent Feature"},
+                {"action": "create_task", "project": "SampleProject", "temp_id": "TASK_CHILD", "title": "Child Task", "parent_ref": "TASK_PARENT", "remaining_work": 1.0},
+                {"action": "create_task", "project": "SampleProject", "temp_id": "TASK_PARENT", "title": "Parent Task", "parent_ref": "FEAT_CHILD", "remaining_work": 1.0},
+            ],
+            plan_store=store,
+            today=date(2026, 12, 10),
+        )
+        plan_id = _extract_plan_id(diff)
+        out = commit_update_set(client, plan_id, plan_store=store)
+        assert "All updates committed cleanly" in out
+
+        # Verify parent-before-child ordering and real parent IDs wired on every child
+        titles = [t for t, _ in created_log]
+        assert titles.index("Parent Feature") < titles.index("Child Feature")
+        assert titles.index("Child Feature") < titles.index("Parent Task")
+        assert titles.index("Parent Task") < titles.index("Child Task")
+        parent_map = dict(created_log)
+        assert parent_map["Parent Feature"] is None
+        assert parent_map["Child Feature"] is not None and parent_map["Child Feature"].endswith("/301")
+        assert parent_map["Parent Task"] is not None and parent_map["Parent Task"].endswith("/302")
+        assert parent_map["Child Task"] is not None and parent_map["Child Task"].endswith("/303")
+
+        # Unknown and circular parent_refs are rejected during preview
+        bad_ref = preview_rebalance(
+            client,
+            weekly_caps={"SampleProject": 10.0},
+            mutations=[
+                {"action": "create_task", "project": "SampleProject", "temp_id": "T1", "title": "Orphan", "parent_ref": "DOES_NOT_EXIST"}
+            ],
+            plan_store=store,
+            today=date(2026, 12, 10),
+        )
+        assert bad_ref.startswith("ERROR:") and "unknown parent_ref" in bad_ref
+
+        cycle = preview_rebalance(
+            client,
+            weekly_caps={"SampleProject": 10.0},
+            mutations=[
+                {"action": "create_feature", "project": "SampleProject", "temp_id": "F1", "title": "F1", "parent_ref": "F2"},
+                {"action": "create_feature", "project": "SampleProject", "temp_id": "F2", "title": "F2", "parent_ref": "F1"},
+            ],
+            plan_store=store,
+            today=date(2026, 12, 10),
+        )
+        assert cycle.startswith("ERROR:") and "Circular parent_ref" in cycle
+
+
+def test_new_sprint_dates_never_land_in_past_and_undated_nodes_not_mutated(tmp_path: Path) -> None:
+    """Bug #3: New sprint anchors on current week (matching preview); undated iterations aren't mutated."""
+    store = PlanStore(str(tmp_path / "dates_plans.json"))
+    created_iterations: List[Dict[str, Any]] = []
+    patched_iterations: List[str] = []
+
+    # Last sprint finished 2 Saturdays ago (Nov 28, 2026); today is Wed Dec 16, 2026
+    nodes_state = {
+        "children": [
+            {
+                "name": "Iteration 1",
+                "identifier": "id-1",
+                "attributes": {
+                    "startDate": "2026-11-22T00:00:00Z",
+                    "finishDate": "2026-11-28T00:00:00Z",
+                },
+            },
+            {
+                "name": "UndatedBacklog",
+                "identifier": "id-undated",
+                "attributes": {},
+            },
+        ]
+    }
+    items = [_make_raw_item(1, "Work Task", remaining=3.0, iteration="SampleProject\\Iteration 1")]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        body = json.loads(request.content.decode("utf-8")) if request.content else None
+
+        if request.method == "POST" and "/wit/wiql" in url:
+            return httpx.Response(200, json={"workItems": [{"id": 1}]})
+        if request.method == "GET" and "/wit/workitems?" in url:
+            return httpx.Response(200, json={"value": items})
+        if request.method == "GET" and "/classificationnodes/Iterations" in url:
+            return httpx.Response(200, json=nodes_state)
+        if request.method == "POST" and "/classificationnodes/Iterations" in url:
+            created_iterations.append(body)
+            node = {"name": body["name"], "identifier": f"id-{body['name']}", "attributes": body["attributes"]}
+            nodes_state["children"].append(node)
+            return httpx.Response(200, json=node)
+        if request.method == "PATCH" and "/classificationnodes/Iterations" in url:
+            patched_iterations.append(url)
+            return httpx.Response(200, json={})
+        if request.method == "POST" and "/teamsettings/iterations" in url:
+            return httpx.Response(200, json={})
+        if request.method == "PATCH" and "/wit/workitems/" in url:
+            return httpx.Response(200, json={"id": 1, "fields": {}})
+        return httpx.Response(404, json={"message": f"Unhandled {request.method} {url}"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        # 1. Existing undated node must NOT be patched with dates as a side effect
+        ensure_iteration_exists(client, "SampleProject", "UndatedBacklog", today=date(2026, 12, 16))
+        assert patched_iterations == []
+
+        # 2. Explicit missing start_iteration anchors on current week (Sun Dec 13 - Sat Dec 19), NOT Nov 29
+        diff = preview_rebalance(
+            client,
+            weekly_caps={"SampleProject": 5.0},
+            start_iteration="Sprint Current",
+            plan_store=store,
+            today=date(2026, 12, 16),
+        )
+        assert "2026-12-13 to 2026-12-19" in diff
+        plan_id = _extract_plan_id(diff)
+        commit_out = commit_update_set(client, plan_id, plan_store=store)
+        assert "All updates committed cleanly" in commit_out
+
+    assert len(created_iterations) == 1
+    assert created_iterations[0]["name"] == "Sprint Current"
+    assert created_iterations[0]["attributes"] == {
+        "startDate": "2026-12-13T00:00:00Z",
+        "finishDate": "2026-12-19T00:00:00Z",
+    }
+
+
+def test_rebalance_rejects_project_outside_weekly_caps(tmp_path: Path) -> None:
+    """Bug #4: Creates referencing a project missing from weekly_caps return an explicit error."""
+    store = PlanStore(str(tmp_path / "caps_plans.json"))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "POST" and "/wit/wiql" in url:
+            return httpx.Response(200, json={"workItems": []})
+        if request.method == "GET" and "/classificationnodes/Iterations" in url:
+            return httpx.Response(200, json={"children": []})
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        out = preview_rebalance(
+            client,
+            weekly_caps={"ProjectA": 5.0},
+            mutations=[{"action": "create_task", "project": "TypoProject", "title": "Lost Task"}],
+            plan_store=store,
+            today=date(2026, 12, 10),
+        )
+    assert out.startswith("ERROR:")
+    assert "TypoProject" in out
+    assert "not in weekly_caps" in out
+
+
+def test_rebalance_warns_on_oversized_tasks_zero_cap_and_global_limit(tmp_path: Path) -> None:
+    """Bug #5: Oversized tasks, 0h cap, and cross-project global limit breaches emit capacity warnings."""
+    store = PlanStore(str(tmp_path / "overcap_plans.json"))
+
+    items_by_proj = {
+        "ProjA": [_make_raw_item(1, "Huge A", remaining=8.0)],
+        "ProjB": [_make_raw_item(2, "Huge B", remaining=7.0)],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        proj = "ProjA" if "/ProjA/" in url else "ProjB"
+        if request.method == "POST" and "/wit/wiql" in url:
+            return httpx.Response(200, json={"workItems": [{"id": i["id"]} for i in items_by_proj[proj]]})
+        if request.method == "GET" and "/wit/workitems?" in url:
+            return httpx.Response(200, json={"value": items_by_proj[proj]})
+        if request.method == "GET" and "/classificationnodes/Iterations" in url:
+            return httpx.Response(200, json={"children": []})
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        # Negative cap is rejected
+        neg = preview_rebalance(client, weekly_caps={"ProjA": -1.0}, plan_store=store, today=date(2026, 12, 10))
+        assert neg.startswith("ERROR:") and "negative" in neg
+
+        # Oversized tasks in both projects trigger per-project OVER CAP and GLOBAL LIMIT EXCEEDED
+        diff = preview_rebalance(
+            client,
+            weekly_caps={"ProjA": 5.0, "ProjB": 5.0},
+            global_weekly_limit=10.0,
+            plan_store=store,
+            today=date(2026, 12, 10),
+        )
+        assert "[CAPACITY WARNINGS]" in diff
+        assert "OVER CAP" in diff
+        assert "GLOBAL LIMIT EXCEEDED" in diff
+        assert "8.0h / 5.0h (1 tasks) ⚠️ OVER CAP" in diff
+
+
+def test_rebalance_close_task_preserves_completed_work_but_removed_does_not(tmp_path: Path) -> None:
+    """Bug #6: Closing/completing a task logs completed_work; Removed does not."""
+    store = PlanStore(str(tmp_path / "close_plans.json"))
+    patches_by_id: Dict[int, List[Dict[str, Any]]] = {}
+
+    items = [
+        _make_raw_item(10, "Finished Task", remaining=3.0, estimate=4.0),
+        _make_raw_item(11, "Cancelled Task", remaining=2.0, estimate=2.0),
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        body = json.loads(request.content.decode("utf-8")) if request.content else None
+        if request.method == "POST" and "/wit/wiql" in url:
+            return httpx.Response(200, json={"workItems": [{"id": 10}, {"id": 11}]})
+        if request.method == "GET" and "/wit/workitems?" in url:
+            return httpx.Response(200, json={"value": items})
+        if request.method == "GET" and "/classificationnodes/Iterations" in url:
+            return httpx.Response(200, json={"children": []})
+        if request.method == "PATCH" and "/wit/workitems/" in url:
+            wid = int(url.split("/wit/workitems/")[1].split("?")[0])
+            patches_by_id[wid] = body
+            return httpx.Response(200, json={"id": wid, "fields": {}})
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        diff = preview_rebalance(
+            client,
+            weekly_caps={"SampleProject": 5.0},
+            mutations=[
+                {"action": "update_task", "project": "SampleProject", "id": 10, "state": "Closed"},
+                {"action": "update_task", "project": "SampleProject", "id": 11, "state": "Removed"},
+            ],
+            plan_store=store,
+            today=date(2026, 12, 10),
+        )
+        assert "Comp=4.0h" in diff
+        plan_id = _extract_plan_id(diff)
+        commit_out = commit_update_set(client, plan_id, plan_store=store)
+        assert "All updates committed cleanly" in commit_out
+
+    assert {"op": "add", "path": "/fields/Microsoft.VSTS.Scheduling.RemainingWork", "value": 0.0} in patches_by_id[10]
+    assert {"op": "add", "path": "/fields/Microsoft.VSTS.Scheduling.CompletedWork", "value": 4.0} in patches_by_id[10]
+    assert not any(op["path"] == "/fields/Microsoft.VSTS.Scheduling.CompletedWork" for op in patches_by_id[11])
+
+
+def test_rebalance_deadline_warnings_for_undated_iterations(tmp_path: Path) -> None:
+    """Bug #7: Tasks with due dates packed into undated iterations emit overdue/unverified warnings."""
+    store = PlanStore(str(tmp_path / "undated_dl.json"))
+    items = [
+        _make_raw_item(1, "Past Due Task", remaining=1.0, due_date="2026-12-01T00:00:00Z"),
+        _make_raw_item(2, "Upcoming Task", remaining=1.0, due_date="2026-12-20T00:00:00Z"),
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "POST" and "/wit/wiql" in url:
+            return httpx.Response(200, json={"workItems": [{"id": 1}, {"id": 2}]})
+        if request.method == "GET" and "/wit/workitems?" in url:
+            return httpx.Response(200, json={"value": items})
+        if request.method == "GET" and "/classificationnodes/Iterations" in url:
+            return httpx.Response(200, json={"children": [{"name": "UndatedSprint", "attributes": {}}]})
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        diff = preview_rebalance(
+            client,
+            weekly_caps={"SampleProject": 5.0},
+            plan_store=store,
+            today=date(2026, 12, 10),
+        )
+    assert "DEADLINE OVERDUE (UNDATED ITERATION)" in diff
+    assert "DEADLINE UNVERIFIED (UNDATED ITERATION)" in diff
+
+
+def test_timezone_resolution_env_header_and_tool_arg(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bug #8: Timezone resolution keeps Saturday evening PT on Saturday instead of Sunday UTC."""
+    # Sunday Dec 13, 2026 00:30 UTC == Saturday Dec 12, 2026 16:30 PST (America/Los_Angeles)
+    sat_evening_pt_in_utc = datetime(2026, 12, 13, 0, 30, tzinfo=timezone.utc)
+
+    monkeypatch.setenv("ADO_TIMEZONE", "UTC")
+    assert resolve_today(now_utc=sat_evening_pt_in_utc) == date(2026, 12, 13)
+
+    monkeypatch.setenv("ADO_TIMEZONE", "America/Los_Angeles")
+    assert resolve_today(now_utc=sat_evening_pt_in_utc) == date(2026, 12, 12)
+
+    # Request header context overrides server ADO_TIMEZONE
+    tok = set_request_context(RequestADOContext(timezone="Pacific/Honolulu"))
+    try:
+        assert resolve_today(now_utc=sat_evening_pt_in_utc) == date(2026, 12, 12)
+        # Explicit arg overrides request context
+        assert resolve_today("Asia/Tokyo", now_utc=sat_evening_pt_in_utc) == date(2026, 12, 13)
+    finally:
+        reset_request_context(tok)
+
+    # Middleware rejects invalid X-ADO-Timezone header with HTTP 400
+    app = create_http_app(
+        auth_token="tok-tz",
+        allowed_hosts=["mcp.example.com", "testserver"],
+        allowed_origins=["https://claude.ai"],
+    )
+    with TestClient(app, base_url="http://mcp.example.com") as client:
+        r_bad_tz = client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+            headers={
+                "Authorization": "Bearer tok-tz",
+                "X-ADO-Timezone": "Mars/Olympus_Mons",
+                "Accept": "application/json, text/event-stream",
+            },
+        )
+        assert r_bad_tz.status_code == 400
+        assert "Invalid IANA timezone" in r_bad_tz.text
+
+
+def test_sprint_subscription_uses_real_default_team_and_surfaces_warnings() -> None:
+    """Bug #9: Subscription resolves real defaultTeam name and returns warning on HTTP error."""
+    team_post_urls: List[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "GET" and "/_apis/projects/RenamedProj?" in url:
+            return httpx.Response(200, json={"id": "p1", "name": "RenamedProj", "defaultTeam": {"name": "Alpha Squad"}})
+        if request.method == "POST" and "/teamsettings/iterations" in url:
+            team_post_urls.append(url)
+            if "Alpha%20Squad" in url:
+                return httpx.Response(200, json={"id": "iter-guid"})
+            return httpx.Response(403, json={"message": "Missing Project and Team write scope"})
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        # Real defaultTeam ("Alpha Squad") is discovered and succeeds
+        warn_ok = subscribe_team_to_iteration(client, "RenamedProj", "iter-guid")
+        assert warn_ok is None
+        assert any("Alpha%20Squad" in u for u in team_post_urls)
+
+        # Explicit failing team surfaces warning instead of swallowing error silently
+        warn_err = subscribe_team_to_iteration(client, "RenamedProj", "iter-guid", team_name="Missing Team")
+        assert warn_err is not None
+        assert "HTTP 403" in warn_err
+        assert "Missing Project and Team write scope" in warn_err
+
+
+def test_nested_iterations_flattened_and_packed_accurately(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bug #10: Nested iterations (Release 1 -> Sprint 1/2) are flattened, shown, and packed."""
+    store = PlanStore(str(tmp_path / "nested_plans.json"))
+    nested_tree = {
+        "name": "SampleProject",
+        "children": [
+            {
+                "name": "Release 1",
+                "identifier": "id-rel-1",
+                "attributes": {},
+                "children": [
+                    {
+                        "name": "Sprint 1",
+                        "identifier": "id-s1",
+                        "attributes": {
+                            "startDate": "2026-12-06T00:00:00Z",
+                            "finishDate": "2026-12-12T00:00:00Z",
+                        },
+                    },
+                    {
+                        "name": "Sprint 2",
+                        "identifier": "id-s2",
+                        "attributes": {
+                            "startDate": "2026-12-13T00:00:00Z",
+                            "finishDate": "2026-12-19T00:00:00Z",
+                        },
+                    },
+                ],
+            }
+        ],
+    }
+    items = [_make_raw_item(1, "Nested Task", remaining=3.0, iteration="SampleProject")]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "POST" and "/wit/wiql" in url:
+            return httpx.Response(200, json={"workItems": [{"id": 1}]})
+        if request.method == "GET" and "/wit/workitems?" in url:
+            return httpx.Response(200, json={"value": items})
+        if request.method == "GET" and "/classificationnodes/Iterations" in url:
+            assert "$depth=10" in url
+            return httpx.Response(200, json=nested_tree)
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        nodes = get_iteration_nodes(client, "SampleProject")
+        assert [n["iteration_path"] for n in nodes] == [
+            "SampleProject\\Release 1\\Sprint 1",
+            "SampleProject\\Release 1\\Sprint 2",
+        ]
+
+        diff = preview_rebalance(
+            client,
+            weekly_caps={"SampleProject": 5.0},
+            plan_store=store,
+            today=date(2026, 12, 10),
+        )
+        assert "Release 1\\Sprint 1" in diff
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        "ado_mcp.server.httpx.Client",
+        lambda *a, **kw: orig_client(transport=httpx.MockTransport(handler)),
+    )
+    board = json.loads(ado_get_board_state(["SampleProject"]))
+    paths = [it["path"] for it in board["projects"]["SampleProject"]["available_iterations"]]
+    assert paths == ["SampleProject\\Release 1\\Sprint 1", "SampleProject\\Release 1\\Sprint 2"]
+
+
+def test_completed_state_lookup_raises_on_http_error() -> None:
+    """Bug #11: HTTP errors during state lookup raise ADOError instead of falling back to 'Closed'."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, json={"message": "Access denied"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(ADOError, match="HTTP 403"):
+            get_completed_state_for_type(client, "SampleProject", "Task")
+
+
+def test_plan_store_thread_safety_and_fail_loud_persistence(tmp_path: Path) -> None:
+    """Bug #12: Concurrent PlanStore writes don't lose plans; unwritable path fails loudly."""
+    store = PlanStore(str(tmp_path / "concurrent_plans.json"))
+
+    def write_plan(i: int) -> str:
+        pid = f"plan-{i}"
+        store.put(pid, {"plan_id": pid, "operations": [{"op": "noop", "i": i}]}, tenant_key="t1")
+        return pid
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        pids = list(pool.map(write_plan, range(24)))
+
+    reloaded = PlanStore(str(tmp_path / "concurrent_plans.json"))
+    for pid in pids:
+        assert reloaded.get(pid, tenant_key="t1") is not None
+
+    # Pointing PlanStore at a path whose parent is an existing regular file must fail loudly
+    blocker_file = tmp_path / "not_a_dir"
+    blocker_file.write_text("x", encoding="utf-8")
+    broken_store = PlanStore(str(blocker_file / "plans.json"))
+    with pytest.raises(RuntimeError, match="Failed to persist staged plan cache"):
+        broken_store.put("p1", {"operations": []})
+
+
+def test_get_work_item_surfaces_comments_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Low #1: Comments API failure is surfaced as comments_error rather than silent empty []."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/comments" in url:
+            return httpx.Response(503, json={"message": "Comments service unavailable"})
+        if "/wit/workitems/77" in url:
+            return httpx.Response(200, json=_make_raw_item(77, "Item With Broken Comments"))
+        return httpx.Response(404)
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        "ado_mcp.server.httpx.Client",
+        lambda *a, **kw: orig_client(transport=httpx.MockTransport(handler)),
+    )
+    res = json.loads(ado_get_work_item("SampleProject", 77, include_comments=True))
+    assert res["id"] == 77
+    assert res["comments"] == []
+    assert "HTTP 503" in res["comments_error"]
+
+
+def test_mcp_tool_errors_return_is_error_true(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Low #3: Tool errors signal isError=true in MCP JSON-RPC results."""
+    monkeypatch.delenv("ADO_ORG", raising=False)
+    monkeypatch.delenv("ADO_PAT", raising=False)
+
+    app = create_http_app(
+        auth_token="tok-err",
+        allowed_hosts=["mcp.example.com", "testserver"],
+        allowed_origins=["https://claude.ai"],
+    )
+    with TestClient(app, base_url="http://mcp.example.com") as client:
+        resp = client.post(
+            "/orgs/org-alpha/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "ado_list_projects", "arguments": {}},
+            },
+            headers={
+                "Authorization": "Bearer tok-err",
+                "Accept": "application/json, text/event-stream",
+            },
+        )
+        assert resp.status_code == 200
+        assert '"isError":true' in resp.text
+        assert "Missing required Azure DevOps credentials" in resp.text
+
+
+def test_split_work_item_validates_upfront_and_reports_partial_writes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Low #4: Upfront validation prevents partial splits; mid-split API error reports created IDs."""
+    post_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal post_count
+        url = str(request.url)
+        body = json.loads(request.content.decode("utf-8")) if request.content else None
+        if request.method == "GET" and "/wit/workitems/50?" in url:
+            return httpx.Response(200, json=_make_raw_item(50, "Parent Task", remaining=4.0))
+        if request.method == "GET" and "/classificationnodes/Iterations" in url:
+            return httpx.Response(
+                200,
+                json={"children": [{"name": "Iteration 2", "identifier": "id-2", "attributes": {"startDate": "2026-12-06T00:00:00Z", "finishDate": "2026-12-12T00:00:00Z"}}]},
+            )
+        if request.method == "POST" and "/teamsettings/iterations" in url:
+            return httpx.Response(200, json={})
+        if request.method == "POST" and "/wit/workitems/$Task" in url:
+            post_count += 1
+            title = next(op["value"] for op in body if op["path"] == "/fields/System.Title")
+            if title == "Fail Second":
+                return httpx.Response(500, json={"message": "ADO write error"})
+            return httpx.Response(200, json=_make_raw_item(600 + post_count, title))
+        return httpx.Response(404)
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        "ado_mcp.server.httpx.Client",
+        lambda *a, **kw: orig_client(transport=httpx.MockTransport(handler)),
+    )
+
+    # 1. Missing title on subtask #2 fails BEFORE any ADO POST is issued
+    with pytest.raises(ToolError, match="missing required field 'title'"):
+        ado_split_work_item(
+            project="SampleProject",
+            parent_work_item_id=50,
+            subtasks=[{"title": "Valid First"}, {"remaining_work": 1.0}],
+        )
+    assert post_count == 0
+
+    # 2. API failure on subtask #2 reports subtask #1's real created ID (#601)
+    with pytest.raises(ToolError) as exc_info:
+        ado_split_work_item(
+            project="SampleProject",
+            parent_work_item_id=50,
+            subtasks=[{"title": "Created First"}, {"title": "Fail Second"}],
+        )
+    assert "#601" in str(exc_info.value)
+    assert "Created First" in str(exc_info.value)
+    assert "parent #50 was not updated" in str(exc_info.value)
+
+
+def test_list_projects_follows_continuation_token() -> None:
+    """Low #5: list_projects follows x-ms-continuationtoken across multiple pages."""
+    seen_urls: List[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        seen_urls.append(url)
+        if "continuationToken=page2" in url:
+            return httpx.Response(200, json={"value": [{"id": "2", "name": "ProjTwo", "state": "wellFormed"}]})
+        return httpx.Response(
+            200,
+            json={"value": [{"id": "1", "name": "ProjOne", "state": "wellFormed"}]},
+            headers={"x-ms-continuationtoken": "page2"},
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        projects = list_projects(client)
+    assert [p["name"] for p in projects] == ["ProjOne", "ProjTwo"]
+    assert len(seen_urls) == 2
+

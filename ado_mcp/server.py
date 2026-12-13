@@ -12,12 +12,12 @@ import argparse
 import json
 import os
 from collections import defaultdict
-from datetime import date
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, NoReturn, Optional, Sequence
 
 import httpx
 import uvicorn
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -36,10 +36,12 @@ from ado_mcp.ado_client import (
     get_iteration_nodes,
     hydrate_work_item,
     list_projects,
+    normalize_date_input,
     parse_ado_date,
     patch_work_item,
 )
 from ado_mcp.auth import MultiTenantMCPMiddleware, parse_auth_tokens
+from ado_mcp.context import resolve_today
 from ado_mcp.rebalancer import commit_update_set, preview_rebalance
 
 SERVER_INSTRUCTIONS = """
@@ -64,8 +66,10 @@ async def health_check(request: Request) -> Response:
     return JSONResponse({"status": "ok", "service": "ado-mcp", "version": __version__})
 
 
-def _format_error(exc: Exception) -> str:
-    return f"ERROR: {exc}"
+def _raise_tool_error(exc: Exception) -> NoReturn:
+    if isinstance(exc, ToolError):
+        raise exc
+    raise ToolError(f"ERROR: {exc}") from exc
 
 
 @mcp.tool()
@@ -80,7 +84,7 @@ def ado_list_projects() -> str:
             projects = list_projects(client)
         return json.dumps({"organization": org, "projects": projects}, indent=2)
     except Exception as exc:
-        return _format_error(exc)
+        _raise_tool_error(exc)
 
 
 @mcp.tool()
@@ -88,6 +92,7 @@ def ado_get_board_state(
     projects: List[str],
     include_done: bool = False,
     include_descriptions: bool = False,
+    timezone: Optional[str] = None,
 ) -> str:
     """
     Reads work items (Epics, Features, User Stories, Issues, Tasks), Remaining/Completed Work hours,
@@ -98,10 +103,12 @@ def ado_get_board_state(
         projects: Exact ADO project names (e.g., ["MyProject"]).
         include_done: If True, also includes Closed/Done/Removed items. Defaults to False.
         include_descriptions: If True, includes full System.Description HTML/text on each item.
+        timezone: Optional IANA timezone name (e.g., "America/Los_Angeles") for computing today's date,
+            iteration timeframes, and deadline countdowns. Overrides X-ADO-Timezone and ADO_TIMEZONE.
     """
     try:
         org, _ = get_ado_config()
-        today = date.today()
+        today = resolve_today(timezone)
         with httpx.Client(timeout=30.0) as client:
             output: Dict[str, Any] = {
                 "organization": org,
@@ -124,7 +131,7 @@ def ado_get_board_state(
                 current_iteration: Optional[str] = None
                 for n in nodes:
                     attrs = n.get("attributes") or {}
-                    path = f"{proj}\\{n['name']}"
+                    path = n.get("iteration_path") or f"{proj}\\{n['name']}"
                     timeframe = classify_iteration_timeframe(
                         attrs.get("startDate"), attrs.get("finishDate"), today=today
                     )
@@ -173,7 +180,7 @@ def ado_get_board_state(
 
         return json.dumps(output, indent=2)
     except Exception as exc:
-        return _format_error(exc)
+        _raise_tool_error(exc)
 
 
 @mcp.tool()
@@ -196,10 +203,14 @@ def ado_get_work_item(
             raw = fetch_raw_work_item(client, project, work_item_id)
             item = hydrate_work_item(raw, project, include_description=True)
             if include_comments:
-                item["comments"] = fetch_work_item_comments(client, project, work_item_id)
+                try:
+                    item["comments"] = fetch_work_item_comments(client, project, work_item_id)
+                except ADOError as exc:
+                    item["comments"] = []
+                    item["comments_error"] = str(exc)
         return json.dumps(item, indent=2)
     except Exception as exc:
-        return _format_error(exc)
+        _raise_tool_error(exc)
 
 
 @mcp.tool()
@@ -265,6 +276,7 @@ def ado_create_work_item(
         if original_estimate is not None:
             fields["original_estimate"] = float(original_estimate)
 
+        iter_warnings: List[str] = []
         with httpx.Client(timeout=30.0) as client:
             created = create_work_item(
                 client,
@@ -274,11 +286,15 @@ def ado_create_work_item(
                 parent_id=parent_id,
                 predecessor_ids=predecessor_ids,
                 successor_ids=successor_ids,
+                warnings=iter_warnings,
             )
             hydrated = hydrate_work_item(created, project, include_description=True)
-        return json.dumps({"status": "created", "work_item": hydrated}, indent=2)
+        payload: Dict[str, Any] = {"status": "created", "work_item": hydrated}
+        if iter_warnings:
+            payload["warnings"] = list(dict.fromkeys(iter_warnings))
+        return json.dumps(payload, indent=2)
     except Exception as exc:
-        return _format_error(exc)
+        _raise_tool_error(exc)
 
 
 @mcp.tool()
@@ -351,6 +367,7 @@ def ado_update_work_item(
             "assigned_to": assigned_to,
             "comment": comment,
         }
+        iter_warnings: List[str] = []
         with httpx.Client(timeout=30.0) as client:
             updated = patch_work_item(
                 client,
@@ -363,11 +380,15 @@ def ado_update_work_item(
                 remove_predecessor_ids=remove_predecessor_ids,
                 add_successor_ids=add_successor_ids,
                 remove_successor_ids=remove_successor_ids,
+                warnings=iter_warnings,
             )
             hydrated = hydrate_work_item(updated, project, include_description=True)
-        return json.dumps({"status": "updated", "work_item": hydrated}, indent=2)
+        payload: Dict[str, Any] = {"status": "updated", "work_item": hydrated}
+        if iter_warnings:
+            payload["warnings"] = list(dict.fromkeys(iter_warnings))
+        return json.dumps(payload, indent=2)
     except Exception as exc:
-        return _format_error(exc)
+        _raise_tool_error(exc)
 
 
 @mcp.tool()
@@ -420,7 +441,7 @@ def ado_complete_work_item(
             indent=2,
         )
     except Exception as exc:
-        return _format_error(exc)
+        _raise_tool_error(exc)
 
 
 @mcp.tool()
@@ -458,38 +479,70 @@ def ado_split_work_item(
         assigned_to: Optional default assignee applied to created subtasks unless overridden per subtask. Omit to leave unassigned.
     """
     if not subtasks:
-        return "ERROR: subtasks must be a non-empty list."
+        raise ToolError("ERROR: subtasks must be a non-empty list.")
 
+    # Validate all subtask specs upfront BEFORE making any write API calls to Azure DevOps
+    normalized_specs: List[Dict[str, Any]] = []
+    try:
+        for idx, spec in enumerate(subtasks):
+            if not isinstance(spec, dict):
+                raise ValueError(f"Subtask at index {idx} must be an object/dict.")
+            title = spec.get("title")
+            if not title or not str(title).strip():
+                raise ValueError(f"Subtask at index {idx} is missing required field 'title'.")
+            wi_type = spec.get("work_item_type", "Task")
+            rem = float(spec.get("remaining_work", 1.0)) if wi_type == "Task" else None
+            orig_est = (
+                float(spec.get("original_estimate", rem))
+                if rem is not None
+                else None
+            )
+            stack_rank = float(spec.get("stack_rank", float((idx + 1) * 1000)))
+            if spec.get("due_date") is not None:
+                normalize_date_input(spec["due_date"])
+            if spec.get("target_date") is not None:
+                normalize_date_input(spec["target_date"])
+            normalized_specs.append(
+                {
+                    "spec": spec,
+                    "title": str(title).strip(),
+                    "wi_type": wi_type,
+                    "rem": rem,
+                    "orig_est": orig_est,
+                    "stack_rank": stack_rank,
+                }
+            )
+    except Exception as exc:
+        _raise_tool_error(exc)
+
+    created_children: List[Dict[str, Any]] = []
+    iter_warnings: List[str] = []
+    current_step = f"fetching parent #{parent_work_item_id}"
     try:
         with httpx.Client(timeout=30.0) as client:
             raw_parent = fetch_raw_work_item(client, project, parent_work_item_id)
             parent = hydrate_work_item(raw_parent, project)
 
-            created_children: List[Dict[str, Any]] = []
             prev_child_id: Optional[int] = None
 
-            for idx, spec in enumerate(subtasks):
-                title = spec.get("title")
-                if not title:
-                    raise ValueError(f"Subtask at index {idx} is missing required field 'title'.")
-
-                wi_type = spec.get("work_item_type", "Task")
-                rem = float(spec.get("remaining_work", 1.0)) if wi_type == "Task" else None
+            for idx, item_cfg in enumerate(normalized_specs):
+                spec = item_cfg["spec"]
+                current_step = f"creating subtask #{idx + 1} ('{item_cfg['title']}')"
                 subtask_assignee = spec["assigned_to"] if "assigned_to" in spec else assigned_to
                 fields: Dict[str, Any] = {
-                    "title": title,
+                    "title": item_cfg["title"],
                     "description": spec.get("description"),
                     "priority": spec.get("priority", parent.get("priority")),
                     "due_date": spec.get("due_date"),
                     "target_date": spec.get("target_date"),
                     "tags": spec.get("tags") if "tags" in spec else (parent.get("tags") or None),
                     "iteration_path": spec.get("iteration_path") or parent.get("iteration_path"),
-                    "stack_rank": spec.get("stack_rank", float((idx + 1) * 1000)),
+                    "stack_rank": item_cfg["stack_rank"],
                     "assigned_to": subtask_assignee,
                 }
-                if rem is not None:
-                    fields["remaining_work"] = rem
-                    fields["original_estimate"] = float(spec.get("original_estimate", rem))
+                if item_cfg["rem"] is not None:
+                    fields["remaining_work"] = item_cfg["rem"]
+                    fields["original_estimate"] = item_cfg["orig_est"]
 
                 preds: List[int] = list(spec.get("predecessor_ids") or [])
                 if chain_sequentially and prev_child_id is not None and prev_child_id not in preds:
@@ -498,10 +551,11 @@ def ado_split_work_item(
                 created = create_work_item(
                     client,
                     project=project,
-                    work_item_type=wi_type,
+                    work_item_type=item_cfg["wi_type"],
                     fields=fields,
                     parent_id=parent_work_item_id,
                     predecessor_ids=preds or None,
+                    warnings=iter_warnings,
                 )
                 hydrated = hydrate_work_item(created, project)
                 created_children.append(hydrated)
@@ -517,20 +571,30 @@ def ado_split_work_item(
             ):
                 parent_patch["remaining_work"] = 0.0
             if parent_patch:
+                current_step = f"updating parent #{parent_work_item_id}"
                 patch_work_item(client, project, parent_work_item_id, fields=parent_patch)
 
-        return json.dumps(
-            {
-                "status": "split_complete",
-                "parent_id": parent_work_item_id,
-                "parent_title": parent.get("title"),
-                "chained_sequentially": chain_sequentially,
-                "created_subtasks": created_children,
-            },
-            indent=2,
-        )
+        payload: Dict[str, Any] = {
+            "status": "split_complete",
+            "parent_id": parent_work_item_id,
+            "parent_title": parent.get("title"),
+            "chained_sequentially": chain_sequentially,
+            "created_subtasks": created_children,
+        }
+        if iter_warnings:
+            payload["warnings"] = list(dict.fromkeys(iter_warnings))
+        return json.dumps(payload, indent=2)
     except Exception as exc:
-        return _format_error(exc)
+        if created_children:
+            created_summary = ", ".join(
+                f"#{c['id']} ({c['title']})" for c in created_children
+            )
+            raise ToolError(
+                f"ERROR: Split failed while {current_step}: {exc}. "
+                f"Partial writes remain in Azure DevOps: {len(created_children)} subtask(s) already created "
+                f"[{created_summary}]; parent #{parent_work_item_id} was not updated."
+            ) from exc
+        _raise_tool_error(exc)
 
 
 @mcp.tool()
@@ -548,7 +612,7 @@ def ado_add_comment(project: str, work_item_id: int, text: str) -> str:
             patch_work_item(client, project, work_item_id, fields={"comment": text})
         return json.dumps({"status": "comment_added", "project": project, "work_item_id": work_item_id}, indent=2)
     except Exception as exc:
-        return _format_error(exc)
+        _raise_tool_error(exc)
 
 
 @mcp.tool()
@@ -557,11 +621,12 @@ def ado_preview_rebalance(
     mutations: Optional[List[Dict[str, Any]]] = None,
     global_weekly_limit: Optional[float] = None,
     start_iteration: Optional[str] = None,
+    timezone: Optional[str] = None,
 ) -> str:
     """
     Simulates adding, updating, closing, reordering, or re-parenting work items and re-packs all open Tasks
     into 1-week Sunday-Saturday Iterations respecting dependency order and weekly hour caps.
-    Automatically anchors on the current Sunday-Saturday week (skipping past iterations) and flags deadline risks.
+    Automatically anchors on the current Sunday-Saturday week (skipping past iterations) and flags deadline/capacity risks.
     Caches the staged update set (scoped to the caller's tenant) and returns a human-readable diff + plan_id.
 
     Args:
@@ -577,35 +642,44 @@ def ado_preview_rebalance(
                clear_parent?, after_refs?, before_refs?}
         global_weekly_limit: Optional cross-project maximum total hours per week. Omit to use sum(weekly_caps.values()).
         start_iteration: Optional iteration name/path to anchor packing (defaults to current Sun-Sat week).
+        timezone: Optional IANA timezone name (e.g., "America/Los_Angeles") for computing today's date.
     """
     try:
         with httpx.Client(timeout=30.0) as client:
-            return preview_rebalance(
+            result = preview_rebalance(
                 client,
                 weekly_caps=weekly_caps,
                 mutations=mutations,
                 global_weekly_limit=global_weekly_limit,
                 start_iteration=start_iteration,
+                timezone=timezone,
             )
+        if result.startswith("ERROR:"):
+            raise ToolError(result)
+        return result
     except Exception as exc:
-        return _format_error(exc)
+        _raise_tool_error(exc)
 
 
 @mcp.tool()
 def ado_commit_update_set(plan_id: str) -> str:
     """
     Commits a previously previewed rebalance update set (by plan_id) to Azure DevOps,
-    creating missing Sunday-Saturday iterations, creating new items in hierarchy order,
+    creating missing Sunday-Saturday iterations, creating new items in parent-before-child order,
     wiring parent/dependency links, safely re-parenting, and patching states/fields/IterationPath/StackRank.
+    If any operation fails, completed work is checkpointed and the plan is retained for safe retry.
 
     Args:
         plan_id: The staged plan_id returned by ado_preview_rebalance.
     """
     try:
         with httpx.Client(timeout=30.0) as client:
-            return commit_update_set(client, plan_id=plan_id)
+            result = commit_update_set(client, plan_id=plan_id)
+        if result.startswith("ERROR:") or "\nErrors encountered:" in result:
+            raise ToolError(result)
+        return result
     except Exception as exc:
-        return _format_error(exc)
+        _raise_tool_error(exc)
 
 
 def _parse_csv_env(name: str, default: List[str]) -> List[str]:

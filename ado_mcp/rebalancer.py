@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import copy
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
+import threading
 import time
 from collections import defaultdict
 from datetime import date, timedelta
@@ -17,6 +20,7 @@ import httpx
 
 from ado_mcp.ado_client import (
     CLOSED_STATES,
+    COMPLETED_WORK_STATES,
     create_work_item,
     current_or_previous_sunday,
     ensure_iteration_exists,
@@ -27,7 +31,9 @@ from ado_mcp.ado_client import (
     parse_ado_date,
     patch_work_item,
 )
-from ado_mcp.context import compute_tenant_fingerprint, resolve_assigned_to
+from ado_mcp.context import compute_tenant_fingerprint, resolve_assigned_to, resolve_today
+
+logger = logging.getLogger(__name__)
 
 PLAN_TTL_SECONDS = 24 * 60 * 60
 
@@ -51,38 +57,53 @@ MUTATION_TYPE_MAP = {
 
 
 class PlanStore:
-    """In-memory + optional JSON-file tenant-scoped staged plan cache with TTL expiry."""
+    """Thread-safe in-memory + optional JSON-file tenant-scoped staged plan cache with TTL expiry."""
 
     def __init__(self, path: Optional[str] = None) -> None:
+        self._lock = threading.RLock()
         self._plans: Dict[str, Dict[str, Any]] = {}
         cleaned_path = (path or "").strip()
         self._path = Path(cleaned_path) if cleaned_path else None
         self._load()
 
     def _load(self) -> None:
-        if not self._path or not self._path.exists():
-            return
-        try:
-            data = json.loads(self._path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                self._plans = data
-                self._prune()
-        except Exception:
-            self._plans = {}
+        with self._lock:
+            if not self._path or not self._path.exists():
+                return
+            try:
+                data = json.loads(self._path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    self._plans = data
+                    self._prune()
+            except Exception as exc:
+                logger.warning("Failed to load staged plan cache from %s: %s", self._path, exc)
+                self._plans = {}
 
     def _save(self) -> None:
-        if not self._path:
-            return
-        try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._path.with_suffix(".tmp")
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(json.dumps(self._plans, indent=2))
-            os.chmod(tmp, 0o600)
-            tmp.replace(self._path)
-        except Exception:
-            pass
+        with self._lock:
+            if not self._path:
+                return
+            tmp = self._path.with_name(
+                f".{self._path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+            )
+            try:
+                self._path.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps(self._plans, indent=2))
+                os.chmod(tmp, 0o600)
+                tmp.replace(self._path)
+            except Exception as exc:
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except OSError:
+                    pass
+                logger.error("Failed to persist staged plan cache at %s: %s", self._path, exc)
+                raise RuntimeError(
+                    f"Failed to persist staged plan cache at '{self._path}': {exc}. "
+                    "Check directory permissions or set ADO_STAGED_PLANS_PATH=\"\" for memory-only mode."
+                ) from exc
 
     def _prune(self) -> None:
         now = time.time()
@@ -101,13 +122,14 @@ class PlanStore:
         *,
         tenant_key: Optional[str] = None,
     ) -> None:
-        self._prune()
-        plan = dict(plan)
-        plan["created_at"] = time.time()
-        if tenant_key is not None:
-            plan["tenant_key"] = tenant_key
-        self._plans[plan_id] = plan
-        self._save()
+        with self._lock:
+            self._prune()
+            plan_copy = copy.deepcopy(plan)
+            plan_copy["created_at"] = time.time()
+            if tenant_key is not None:
+                plan_copy["tenant_key"] = tenant_key
+            self._plans[plan_id] = plan_copy
+            self._save()
 
     def get(
         self,
@@ -115,21 +137,23 @@ class PlanStore:
         *,
         tenant_key: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        self._prune()
-        plan = self._plans.get(plan_id)
-        if not plan:
-            return None
-        stored_tenant = plan.get("tenant_key")
-        if stored_tenant is not None or tenant_key is not None:
-            if not stored_tenant or not tenant_key:
+        with self._lock:
+            self._prune()
+            plan = self._plans.get(plan_id)
+            if not plan:
                 return None
-            if not hmac.compare_digest(str(stored_tenant), str(tenant_key)):
-                return None
-        return plan
+            stored_tenant = plan.get("tenant_key")
+            if stored_tenant is not None or tenant_key is not None:
+                if not stored_tenant or not tenant_key:
+                    return None
+                if not hmac.compare_digest(str(stored_tenant), str(tenant_key)):
+                    return None
+            return copy.deepcopy(plan)
 
     def delete(self, plan_id: str) -> None:
-        self._plans.pop(plan_id, None)
-        self._save()
+        with self._lock:
+            self._plans.pop(plan_id, None)
+            self._save()
 
 
 def get_default_plan_store() -> PlanStore:
@@ -196,12 +220,15 @@ def topological_sort_tasks(tasks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 def _next_iteration_name(existing_names: List[str]) -> str:
     """Computes the next sequential 'Iteration N' name without colliding with existing ones."""
     max_num = 0
+    leaf_names = set()
     for name in existing_names:
-        m = re.match(r"^Iteration\s+(\d+)$", name.strip(), re.IGNORECASE)
+        leaf = name.split("\\")[-1].strip()
+        leaf_names.add(leaf)
+        m = re.match(r"^Iteration\s+(\d+)$", leaf, re.IGNORECASE)
         if m:
             max_num = max(max_num, int(m.group(1)))
     candidate = max_num + 1 if max_num > 0 else len(existing_names) + 1
-    while f"Iteration {candidate}" in existing_names:
+    while f"Iteration {candidate}" in existing_names or f"Iteration {candidate}" in leaf_names:
         candidate += 1
     return f"Iteration {candidate}"
 
@@ -210,13 +237,15 @@ def _build_future_iteration_schedule(
     nodes: List[Dict[str, Any]],
     start_iteration: Optional[str] = None,
     today: Optional[date] = None,
+    project: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """
     Returns chronologically ordered iterations starting from the current (or requested)
     Sun-Sat week, skipping already-finished past iterations by default.
+    Supports both flat ('Iteration 1') and nested ('Release 1\\Sprint 1') relative paths.
     """
-    ref = today or date.today()
-    all_names = [n["name"] for n in nodes]
+    ref = today or resolve_today()
+    all_names = [n.get("relative_path") or n["name"] for n in nodes]
 
     schedule: List[Dict[str, Any]] = []
     latest_finish: Optional[date] = None
@@ -228,7 +257,7 @@ def _build_future_iteration_schedule(
             latest_finish = f_date
         schedule.append(
             {
-                "name": n["name"],
+                "name": n.get("relative_path") or n["name"],
                 "start_date": s_date,
                 "finish_date": f_date,
                 "exists": True,
@@ -236,15 +265,30 @@ def _build_future_iteration_schedule(
         )
 
     if start_iteration:
-        short_start = start_iteration.split("\\")[-1]
-        idx = next((i for i, it in enumerate(schedule) if it["name"] == short_start), None)
+        cleaned_start = start_iteration.strip("\\")
+        if project and cleaned_start.startswith(f"{project}\\"):
+            rel_start = cleaned_start[len(project) + 1 :]
+        else:
+            rel_start = cleaned_start
+        short_start = rel_start.split("\\")[-1]
+
+        idx = next((i for i, it in enumerate(schedule) if it["name"] == rel_start), None)
+        if idx is None:
+            idx = next(
+                (i for i, it in enumerate(schedule) if it["name"].split("\\")[-1] == short_start),
+                None,
+            )
         if idx is not None:
             active_schedule = schedule[idx:]
         else:
-            start_sun = next_sunday(latest_finish + timedelta(days=1)) if latest_finish else current_or_previous_sunday(ref)
+            start_sun = (
+                next_sunday(latest_finish + timedelta(days=1))
+                if latest_finish is not None and latest_finish >= ref
+                else current_or_previous_sunday(ref)
+            )
             active_schedule = [
                 {
-                    "name": short_start,
+                    "name": rel_start,
                     "start_date": start_sun,
                     "finish_date": start_sun + timedelta(days=6),
                     "exists": False,
@@ -259,7 +303,7 @@ def _build_future_iteration_schedule(
             new_name = _next_iteration_name(all_names)
             start_sun = (
                 next_sunday(latest_finish + timedelta(days=1))
-                if latest_finish and latest_finish >= ref
+                if latest_finish is not None and latest_finish >= ref
                 else current_or_previous_sunday(ref)
             )
             active_schedule = [
@@ -283,7 +327,7 @@ def _ensure_schedule_length(
     needed_index: int,
     today: Optional[date] = None,
 ) -> None:
-    ref = today or date.today()
+    ref = today or resolve_today()
     known_names = list(all_existing_names) + [
         s["name"] for s in active_schedule if s["name"] not in all_existing_names
     ]
@@ -305,6 +349,99 @@ def _ensure_schedule_length(
         )
 
 
+def _validate_parent_refs(
+    new_items: List[Dict[str, Any]],
+    explicit_updates: Dict[int, Dict[str, Any]],
+) -> Optional[str]:
+    """Validates that string parent_refs resolve to known temp_ids/numeric IDs and contain no cycles."""
+    new_temp_ids = {it["id"] for it in new_items}
+
+    def _is_valid_ref(ref: Any) -> bool:
+        if ref is None or isinstance(ref, int):
+            return True
+        if isinstance(ref, str):
+            return ref.isdigit() or ref in new_temp_ids
+        return False
+
+    parent_map: Dict[str, str] = {}
+    for it in new_items:
+        pref = it.get("parent_id")
+        if not _is_valid_ref(pref):
+            return (
+                f"ERROR: New item '{it['id']}' has unknown parent_ref '{pref}' "
+                "(not a numeric work item ID or temp_id in this plan)."
+            )
+        if isinstance(pref, str) and pref in new_temp_ids:
+            parent_map[str(it["id"])] = pref
+
+    for wid, upd in explicit_updates.items():
+        if "parent_ref" in upd:
+            pref = upd["parent_ref"]
+            if not _is_valid_ref(pref):
+                return (
+                    f"ERROR: Update to work item #{wid} has unknown parent_ref '{pref}' "
+                    "(not a numeric work item ID or temp_id in this plan)."
+                )
+
+    # Detect cycles in parent_ref chains among newly created items
+    for start in parent_map:
+        visited: set[str] = set()
+        curr: Optional[str] = start
+        while curr is not None and curr in parent_map:
+            if curr in visited:
+                return f"ERROR: Circular parent_ref cycle detected involving '{curr}'."
+            visited.add(curr)
+            curr = parent_map[curr]
+
+    return None
+
+
+def _topological_sort_creates(create_ops: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Orders create operations so every new parent is created before its children (including
+    same-level parents like Feature->Feature or Task->Task), using hierarchy rank and
+    original order as tie-breakers.
+    """
+    op_by_temp: Dict[str, Tuple[int, Dict[str, Any]]] = {
+        op["temp_id"]: (idx, op) for idx, op in enumerate(create_ops)
+    }
+    in_degree: Dict[str, int] = {op["temp_id"]: 0 for op in create_ops}
+    adj: Dict[str, List[str]] = defaultdict(list)
+
+    for op in create_ops:
+        tid = op["temp_id"]
+        pref = op.get("parent_ref")
+        if isinstance(pref, str) and pref in op_by_temp and pref != tid:
+            adj[pref].append(tid)
+            in_degree[tid] += 1
+
+    def _sort_key(tid: str) -> Tuple[int, int]:
+        idx, op = op_by_temp[tid]
+        return (HIERARCHY_CREATE_ORDER.get(op["work_item_type"], 3), idx)
+
+    ready = sorted([tid for tid, deg in in_degree.items() if deg == 0], key=_sort_key)
+    ordered: List[Dict[str, Any]] = []
+
+    while ready:
+        curr = ready.pop(0)
+        ordered.append(op_by_temp[curr][1])
+        for child in adj[curr]:
+            in_degree[child] -= 1
+            if in_degree[child] == 0:
+                ready.append(child)
+                ready.sort(key=_sort_key)
+
+    if len(ordered) < len(create_ops):
+        seen = {op["temp_id"] for op in ordered}
+        leftovers = sorted(
+            [tid for tid in op_by_temp if tid not in seen],
+            key=_sort_key,
+        )
+        ordered.extend(op_by_temp[tid][1] for tid in leftovers)
+
+    return ordered
+
+
 def preview_rebalance(
     client: httpx.Client,
     weekly_caps: Dict[str, float],
@@ -313,17 +450,24 @@ def preview_rebalance(
     start_iteration: Optional[str] = None,
     plan_store: Optional[PlanStore] = None,
     today: Optional[date] = None,
+    timezone: Optional[str] = None,
 ) -> str:
     """
     Simulates adding, updating, closing, or re-parenting work items and re-packs all open Tasks
     into 1-week Sunday-Saturday Iterations respecting dependency order and weekly hour caps.
     """
     store = plan_store or STAGED_PLANS
-    ref_today = today or date.today()
+    ref_today = today or resolve_today(timezone)
     org, pat = get_ado_config()
     tenant_key = compute_tenant_fingerprint(org, pat)
 
-    total_allocated = sum(weekly_caps.values())
+    if not weekly_caps:
+        return "ERROR: weekly_caps must include at least one project."
+    for proj_name, proj_cap in weekly_caps.items():
+        if float(proj_cap) < 0:
+            return f"ERROR: weekly_caps['{proj_name}'] cannot be negative ({proj_cap}h)."
+
+    total_allocated = sum(float(v) for v in weekly_caps.values())
     if global_weekly_limit is not None and total_allocated > global_weekly_limit + 1e-6:
         return (
             f"ERROR: Sum of weekly_caps ({total_allocated}h) exceeds global_weekly_limit "
@@ -341,6 +485,7 @@ def preview_rebalance(
 
     item_by_id: Dict[Any, Dict[str, Any]] = {it["id"]: dict(it) for it in all_items}
     new_items: List[Dict[str, Any]] = []
+    seen_temp_ids: set[str] = set()
     explicit_updates: Dict[int, Dict[str, Any]] = defaultdict(dict)
     explicit_add_preds: Dict[int, List[Any]] = defaultdict(list)
     explicit_add_succs: Dict[int, List[Any]] = defaultdict(list)
@@ -350,11 +495,23 @@ def preview_rebalance(
         proj = mut.get("project")
         if not proj:
             return f"ERROR: Mutation #{idx + 1} is missing required field 'project'."
+        if proj not in weekly_caps:
+            return (
+                f"ERROR: Mutation #{idx + 1} targets project '{proj}', which is not in weekly_caps "
+                f"({projects}). Add '{proj}' to weekly_caps or fix the project name."
+            )
 
         if action in MUTATION_TYPE_MAP or action == "create_item":
+            title = mut.get("title")
+            if not title:
+                return f"ERROR: Mutation #{idx + 1} ({action}) is missing required field 'title'."
             wi_type = MUTATION_TYPE_MAP.get(action) or mut.get("work_item_type", "Task")
             prefix = wi_type.upper().replace(" ", "_")
             temp_id = mut.get("temp_id") or f"NEW_{prefix}_{idx + 1}"
+            if temp_id in seen_temp_ids:
+                return f"ERROR: Duplicate temp_id '{temp_id}' in mutations."
+            seen_temp_ids.add(temp_id)
+
             after_refs = list(mut.get("after_refs") or [])
             before_refs = list(mut.get("before_refs") or [])
             default_hours = 1.0 if wi_type == "Task" else 0.0
@@ -364,7 +521,7 @@ def preview_rebalance(
                 "is_new": True,
                 "project": proj,
                 "type": wi_type,
-                "title": mut["title"],
+                "title": title,
                 "state": mut.get("state") or "New",
                 "description": mut.get("description"),
                 "assigned_to": resolved_assignee,
@@ -393,6 +550,7 @@ def preview_rebalance(
             if tid not in item_by_id:
                 return f"ERROR: Work item #{tid} not found among open items in {projects}."
             target = item_by_id[tid]
+            prev_remaining = float(target.get("remaining_work") or 0.0)
 
             for field_name in (
                 "title",
@@ -443,11 +601,21 @@ def preview_rebalance(
                 )
                 explicit_add_succs[tid].extend(mut["before_refs"])
 
-            # If transitioning to a closed/done state, default remaining_work to 0 unless explicitly set
-            if target.get("state") in CLOSED_STATES and "remaining_work" not in mut:
-                if target.get("type") == "Task" and target.get("remaining_work", 0.0) > 0:
+            # If transitioning a Task to a closed/done state, zero remaining_work and preserve
+            # completed_work (matching ado_complete_work_item) unless explicitly overridden.
+            if target.get("state") in CLOSED_STATES and target.get("type") == "Task":
+                if "remaining_work" not in mut and prev_remaining > 0:
                     target["remaining_work"] = 0.0
                     explicit_updates[tid]["remaining_work"] = 0.0
+                if (
+                    target.get("state") in COMPLETED_WORK_STATES
+                    and "completed_work" not in mut
+                    and float(target.get("completed_work") or 0.0) == 0.0
+                ):
+                    inferred_completed = float(target.get("original_estimate") or 0.0) or prev_remaining
+                    if inferred_completed > 0:
+                        target["completed_work"] = inferred_completed
+                        explicit_updates[tid]["completed_work"] = inferred_completed
 
         else:
             return (
@@ -456,8 +624,16 @@ def preview_rebalance(
                 "update_task, update_item."
             )
 
+    parent_err = _validate_parent_refs(new_items, explicit_updates)
+    if parent_err:
+        return parent_err
+
     patch_operations: List[Dict[str, Any]] = []
     deadline_warnings: List[str] = []
+    capacity_warnings: List[str] = []
+    global_week_hours: Dict[str, float] = defaultdict(float)
+    global_week_labels: Dict[str, str] = {}
+
     cap_header = (
         f"Global Cap: {global_weekly_limit}h/wk"
         if global_weekly_limit is not None
@@ -467,11 +643,12 @@ def preview_rebalance(
         f"=== PROPOSED ADO UPDATE SET ({cap_header} | Sun–Sat Weeks) ==="
     ]
 
-    for proj, cap in weekly_caps.items():
+    for proj, cap_raw in weekly_caps.items():
+        cap = float(cap_raw)
         nodes = nodes_by_proj.get(proj, [])
-        all_existing_names = [n["name"] for n in nodes]
+        all_existing_names = [n.get("relative_path") or n["name"] for n in nodes]
         active_schedule = _build_future_iteration_schedule(
-            nodes, start_iteration=start_iteration, today=ref_today
+            nodes, start_iteration=start_iteration, today=ref_today, project=proj
         )
 
         # Open tasks get packed into weekly iterations; closed/done tasks get patched directly without occupying capacity
@@ -498,6 +675,8 @@ def preview_rebalance(
             slot = active_schedule[week_idx]
             target_iter_name = slot["name"]
             target_iter_path = f"{proj}\\{target_iter_name}"
+            slot_start_iso = slot["start_date"].isoformat() if slot.get("start_date") else None
+            slot_finish_iso = slot["finish_date"].isoformat() if slot.get("finish_date") else None
             new_stack_rank = float((rank_idx + 1) * 1000)
 
             old_iter = task.get("iteration_path")
@@ -506,14 +685,46 @@ def preview_rebalance(
             current_week_hours += hrs
             week_buckets[target_iter_name].append(task)
 
-            # Check deadline risk
+            if hrs > cap + 1e-6:
+                capacity_warnings.append(
+                    f"  ⚠️ OVER CAP: {proj} {task['id']} ({task['title']}) requires {hrs:.1f}h "
+                    f"> weekly cap {cap:.1f}h in {target_iter_name} — consider splitting with "
+                    f"ado_split_work_item or raising weekly_caps['{proj}']"
+                )
+
+            if slot.get("start_date") and slot.get("finish_date"):
+                week_key = slot["start_date"].isoformat()
+                global_week_labels[week_key] = (
+                    f"Week {slot['start_date'].isoformat()} to {slot['finish_date'].isoformat()}"
+                )
+            else:
+                week_key = f"slot-{week_idx}"
+                global_week_labels.setdefault(week_key, f"Slot #{week_idx + 1} (undated)")
+            global_week_hours[week_key] += hrs
+
+            # Check deadline risk (including undated iterations)
             deadline_str = task.get("due_date") or task.get("finish_date") or task.get("target_date")
             deadline_dt = parse_ado_date(deadline_str) if deadline_str else None
-            if deadline_dt and slot.get("finish_date") and slot["finish_date"] > deadline_dt:
-                deadline_warnings.append(
-                    f"  ⚠️ DEADLINE RISK: {task['id']} ({task['title']}) due {deadline_dt.isoformat()} "
-                    f"but scheduled in {target_iter_name} (ends {slot['finish_date'].isoformat()})"
-                )
+            if deadline_dt:
+                slot_finish = slot.get("finish_date")
+                if slot_finish is not None and slot_finish > deadline_dt:
+                    deadline_warnings.append(
+                        f"  ⚠️ DEADLINE RISK: {task['id']} ({task['title']}) due {deadline_dt.isoformat()} "
+                        f"but scheduled in {target_iter_name} (ends {slot_finish.isoformat()})"
+                    )
+                elif slot_finish is None:
+                    if deadline_dt < ref_today:
+                        deadline_warnings.append(
+                            f"  ⚠️ DEADLINE OVERDUE (UNDATED ITERATION): {task['id']} ({task['title']}) "
+                            f"was due {deadline_dt.isoformat()} (past as of {ref_today.isoformat()}) "
+                            f"and scheduled in undated iteration {target_iter_name}"
+                        )
+                    else:
+                        deadline_warnings.append(
+                            f"  ⚠️ DEADLINE UNVERIFIED (UNDATED ITERATION): {task['id']} ({task['title']}) "
+                            f"due {deadline_dt.isoformat()} is scheduled in undated iteration "
+                            f"{target_iter_name} (no finish date)"
+                        )
 
             if task.get("is_new"):
                 patch_operations.append(
@@ -528,6 +739,8 @@ def preview_rebalance(
                         "assigned_to": task.get("assigned_to"),
                         "iteration_name": target_iter_name,
                         "iteration_path": target_iter_path,
+                        "iteration_start_date": slot_start_iso,
+                        "iteration_finish_date": slot_finish_iso,
                         "remaining_work": hrs,
                         "original_estimate": task.get("original_estimate", hrs),
                         "stack_rank": new_stack_rank,
@@ -545,6 +758,10 @@ def preview_rebalance(
                 if old_iter != target_iter_path:
                     changes["iteration_path"] = target_iter_path
                     changes["iteration_name"] = target_iter_name
+                    if slot_start_iso:
+                        changes["iteration_start_date"] = slot_start_iso
+                    if slot_finish_iso:
+                        changes["iteration_finish_date"] = slot_finish_iso
                 if abs(float(task.get("stack_rank", 0.0)) - new_stack_rank) > 1.0:
                     changes["stack_rank"] = new_stack_rank
                 changes.update(explicit_updates.get(task["id"], {}))
@@ -591,7 +808,9 @@ def preview_rebalance(
                 )
 
         # Handle newly created non-Task items (Epics, Features, User Stories, Issues)
-        default_iter_name = active_schedule[0]["name"]
+        default_slot = active_schedule[0]
+        default_iter_name = default_slot["name"]
+        slot_by_path = {f"{proj}\\{s['name']}": (i, s) for i, s in enumerate(active_schedule)}
         for non_task in [
             it for it in new_items if it["project"] == proj and it["type"] != "Task"
         ]:
@@ -603,12 +822,28 @@ def preview_rebalance(
             if non_task.get("iteration_path"):
                 nt_iter_path = non_task["iteration_path"]
             elif child_iters:
-                nt_iter_path = sorted(child_iters)[0]
+                nt_iter_path = min(
+                    child_iters,
+                    key=lambda p: slot_by_path[p][0] if p in slot_by_path else 999999,
+                )
             else:
                 nt_iter_path = f"{proj}\\{default_iter_name}"
-            nt_iter_name = nt_iter_path.split("\\", 1)[1] if "\\" in nt_iter_path else default_iter_name
-            patch_operations.insert(
-                0,
+
+            nt_iter_name = (
+                nt_iter_path.split("\\", 1)[1] if "\\" in nt_iter_path else default_iter_name
+            )
+            matched_slot = slot_by_path.get(nt_iter_path, (0, default_slot))[1] if nt_iter_path in slot_by_path else None
+            nt_start_iso = (
+                matched_slot["start_date"].isoformat()
+                if matched_slot and matched_slot.get("start_date")
+                else None
+            )
+            nt_finish_iso = (
+                matched_slot["finish_date"].isoformat()
+                if matched_slot and matched_slot.get("finish_date")
+                else None
+            )
+            patch_operations.append(
                 {
                     "op": "create",
                     "project": proj,
@@ -620,6 +855,8 @@ def preview_rebalance(
                     "assigned_to": non_task.get("assigned_to"),
                     "iteration_name": nt_iter_name,
                     "iteration_path": nt_iter_path,
+                    "iteration_start_date": nt_start_iso,
+                    "iteration_finish_date": nt_finish_iso,
                     "stack_rank": non_task["stack_rank"],
                     "priority": non_task.get("priority"),
                     "due_date": non_task.get("due_date"),
@@ -628,11 +865,13 @@ def preview_rebalance(
                     "parent_ref": non_task.get("parent_id"),
                     "predecessors": list(non_task.get("predecessors") or []),
                     "successors": list(non_task.get("successors") or []),
-                },
+                }
             )
 
         diff_lines.append(f"\nProject: {proj} (Cap: {cap:.1f}h/week)")
-        new_ops = [p for p in patch_operations if p["project"] == proj and p["op"] == "create"]
+        new_ops = _topological_sort_creates(
+            [p for p in patch_operations if p["project"] == proj and p["op"] == "create"]
+        )
         upd_ops = [p for p in patch_operations if p["project"] == proj and p["op"] == "update"]
 
         if new_ops:
@@ -653,8 +892,16 @@ def preview_rebalance(
                 ch = op["changes"]
                 notes: List[str] = []
                 if "iteration_path" in ch:
-                    old_short = (op["old_iteration"] or "Backlog").split("\\")[-1]
-                    new_short = ch["iteration_path"].split("\\")[-1]
+                    old_short = (
+                        op["old_iteration"].split("\\", 1)[1]
+                        if op.get("old_iteration") and "\\" in op["old_iteration"]
+                        else (op.get("old_iteration") or "Backlog")
+                    )
+                    new_short = (
+                        ch["iteration_path"].split("\\", 1)[1]
+                        if "\\" in ch["iteration_path"]
+                        else ch["iteration_path"]
+                    )
                     notes.append(f"{old_short} -> {new_short}")
                 if "state" in ch:
                     notes.append(f"State={ch['state']}")
@@ -662,6 +909,8 @@ def preview_rebalance(
                     notes.append(f"Assigned={ch['assigned_to'] or '(unassigned)'}")
                 if "remaining_work" in ch:
                     notes.append(f"Rem={ch['remaining_work']}h")
+                if "completed_work" in ch:
+                    notes.append(f"Comp={ch['completed_work']}h")
                 if "due_date" in ch:
                     notes.append(f"Due={ch['due_date']}")
                 if "target_date" in ch:
@@ -686,9 +935,22 @@ def preview_rebalance(
                 date_range = ""
                 if slot.get("start_date") and slot.get("finish_date"):
                     date_range = f" ({slot['start_date'].isoformat()} to {slot['finish_date'].isoformat()})"
+                over_flag = " ⚠️ OVER CAP" if tot > cap + 1e-6 else ""
                 diff_lines.append(
-                    f"    {iname}{date_range}: {tot:.1f}h / {cap:.1f}h ({len(btasks)} tasks)"
+                    f"    {iname}{date_range}: {tot:.1f}h / {cap:.1f}h ({len(btasks)} tasks){over_flag}"
                 )
+
+    if global_weekly_limit is not None:
+        for wk_key, tot_hrs in sorted(global_week_hours.items()):
+            if tot_hrs > global_weekly_limit + 1e-6:
+                capacity_warnings.append(
+                    f"  ⚠️ GLOBAL LIMIT EXCEEDED: {global_week_labels[wk_key]} totals "
+                    f"{tot_hrs:.1f}h across projects > global_weekly_limit ({global_weekly_limit:.1f}h)"
+                )
+
+    if capacity_warnings:
+        diff_lines.append("\n[CAPACITY WARNINGS]")
+        diff_lines.extend(capacity_warnings)
 
     if deadline_warnings:
         diff_lines.append("\n[DEADLINE WARNINGS]")
@@ -730,7 +992,11 @@ def commit_update_set(
     plan_id: str,
     plan_store: Optional[PlanStore] = None,
 ) -> str:
-    """Commits a tenant-scoped staged rebalance plan to Azure DevOps."""
+    """
+    Commits a tenant-scoped staged rebalance plan to Azure DevOps.
+    Uses topological parent ordering, preview-faithful sprint dates, and checkpointed progress
+    so partial failures retain the plan and can be safely retried without duplicating creates.
+    """
     store = plan_store or STAGED_PLANS
     org, pat = get_ado_config()
     tenant_key = compute_tenant_fingerprint(org, pat)
@@ -743,18 +1009,65 @@ def commit_update_set(
         store.delete(plan_id)
         return f"Plan '{plan_id}' has 0 changes to apply—board is already balanced."
 
-    temp_to_real_id: Dict[str, int] = {}
+    progress = plan.get("progress") or {}
+    temp_to_real_id: Dict[str, int] = dict(progress.get("created") or {})
+    completed_links: set[str] = set(progress.get("linked") or [])
+    completed_updates: set[int] = {int(i) for i in (progress.get("updated") or [])}
+
+    ensured_iters: set[Tuple[str, str]] = set()
+    warnings: List[str] = []
     results: List[str] = [f"=== COMMITTING PLAN {plan_id} TO AZURE DEVOPS ==="]
     errors: List[str] = []
 
-    create_ops = [op for op in operations if op["op"] == "create"]
-    create_ops.sort(key=lambda o: HIERARCHY_CREATE_ORDER.get(o["work_item_type"], 3))
+    def _ensure_op_iteration(
+        proj: str,
+        iter_name: str,
+        start_iso: Optional[str],
+        finish_iso: Optional[str],
+    ) -> None:
+        key = (proj, iter_name)
+        if key in ensured_iters:
+            return
+        start_dt = parse_ado_date(start_iso) if start_iso else None
+        finish_dt = parse_ado_date(finish_iso) if finish_iso else None
+        ensure_iteration_exists(
+            client,
+            proj,
+            iter_name,
+            start_date=start_dt,
+            finish_date=finish_dt,
+            warnings=warnings,
+        )
+        ensured_iters.add(key)
 
-    # Pass 1: Create new items in hierarchy order (Epics -> Features -> Stories -> Tasks)
+    create_ops = _topological_sort_creates([op for op in operations if op["op"] == "create"])
+    update_ops = [op for op in operations if op["op"] == "update"]
+
+    # Pass 1: Create new items in parent-before-child topological order
     for op in create_ops:
         proj = op["project"]
+        tid = op["temp_id"]
+        if tid in temp_to_real_id:
+            results.append(
+                f"  [SKIPPED - ALREADY CREATED] {op['work_item_type']} #{temp_to_real_id[tid]} ({tid})"
+            )
+            continue
         try:
-            ensure_iteration_exists(client, proj, op["iteration_name"])
+            parent_ref = op.get("parent_ref")
+            resolved_parent = _resolve_ref(parent_ref, temp_to_real_id)
+            if parent_ref is not None and resolved_parent is None:
+                errors.append(
+                    f"  [ERROR creating {tid}] Unresolved parent_ref '{parent_ref}' "
+                    "(parent item was not created)."
+                )
+                continue
+
+            _ensure_op_iteration(
+                proj,
+                op["iteration_name"],
+                op.get("iteration_start_date"),
+                op.get("iteration_finish_date"),
+            )
             fields: Dict[str, Any] = {
                 "title": op["title"],
                 "iteration_path": op["iteration_path"],
@@ -772,57 +1085,123 @@ def commit_update_set(
                 fields["remaining_work"] = op["remaining_work"]
                 fields["original_estimate"] = op.get("original_estimate", op["remaining_work"])
 
-            resolved_parent = _resolve_ref(op.get("parent_ref"), temp_to_real_id)
             created = create_work_item(
                 client,
                 project=proj,
                 work_item_type=op["work_item_type"],
                 fields=fields,
                 parent_id=resolved_parent,
+                ensure_iteration=False,
             )
             real_id = created["id"]
-            temp_to_real_id[op["temp_id"]] = real_id
+            temp_to_real_id[tid] = real_id
             results.append(
-                f"  [CREATED] {op['work_item_type']} #{real_id} ({op['temp_id']}) -> {op['iteration_path']} | {op['title']}"
+                f"  [CREATED] {op['work_item_type']} #{real_id} ({tid}) -> {op['iteration_path']} | {op['title']}"
             )
         except Exception as exc:
-            errors.append(f"  [ERROR creating {op['temp_id']}] {exc}")
+            errors.append(f"  [ERROR creating {tid}] {exc}")
 
     # Pass 2: Wire dependency links (both predecessors AND successors) on newly created items
     for op in create_ops:
-        real_id = temp_to_real_id.get(op["temp_id"])
+        tid = op["temp_id"]
+        if tid in completed_links:
+            continue
+        real_id = temp_to_real_id.get(tid)
         if not real_id:
             continue
-        preds = [
-            rid
-            for p in (op.get("predecessors") or [])
-            if (rid := _resolve_ref(p, temp_to_real_id)) is not None
-        ]
-        succs = [
-            rid
-            for s in (op.get("successors") or [])
-            if (rid := _resolve_ref(s, temp_to_real_id)) is not None
-        ]
-        if preds or succs:
-            try:
-                patch_work_item(
-                    client,
-                    project=op["project"],
-                    work_item_id=real_id,
-                    add_predecessor_ids=preds,
-                    add_successor_ids=succs,
-                )
-            except Exception as exc:
-                errors.append(f"  [ERROR linking dependencies on #{real_id}] {exc}")
+
+        raw_preds = list(op.get("predecessors") or [])
+        raw_succs = list(op.get("successors") or [])
+        if not raw_preds and not raw_succs:
+            completed_links.add(tid)
+            continue
+
+        unresolved: List[str] = []
+        preds: List[int] = []
+        for p in raw_preds:
+            rid = _resolve_ref(p, temp_to_real_id)
+            if rid is None:
+                unresolved.append(f"predecessor '{p}'")
+            else:
+                preds.append(rid)
+
+        succs: List[int] = []
+        for s in raw_succs:
+            rid = _resolve_ref(s, temp_to_real_id)
+            if rid is None:
+                unresolved.append(f"successor '{s}'")
+            else:
+                succs.append(rid)
+
+        if unresolved:
+            errors.append(
+                f"  [ERROR linking dependencies on #{real_id} ({tid})] Unresolved refs: {', '.join(unresolved)}"
+            )
+            continue
+
+        try:
+            patch_work_item(
+                client,
+                project=op["project"],
+                work_item_id=real_id,
+                add_predecessor_ids=preds or None,
+                add_successor_ids=succs or None,
+                ensure_iteration=False,
+            )
+            completed_links.add(tid)
+        except Exception as exc:
+            errors.append(f"  [ERROR linking dependencies on #{real_id}] {exc}")
 
     # Pass 3: Patch existing items (fields, safe re-parenting, and dependencies)
-    for op in [o for o in operations if o["op"] == "update"]:
+    for u_idx, op in enumerate(update_ops):
         proj = op["project"]
         wid = op["id"]
         ch = op["changes"]
+        if u_idx in completed_updates:
+            results.append(
+                f"  [SKIPPED - ALREADY UPDATED] {op.get('work_item_type', 'Item')} #{wid}"
+            )
+            continue
         try:
+            resolved_parent: Optional[int] = None
+            if "parent_ref" in ch and ch["parent_ref"] is not None:
+                resolved_parent = _resolve_ref(ch["parent_ref"], temp_to_real_id)
+                if resolved_parent is None:
+                    errors.append(
+                        f"  [ERROR updating #{wid}] Unresolved parent_ref '{ch['parent_ref']}'."
+                    )
+                    continue
+
+            unresolved_deps: List[str] = []
+            preds: List[int] = []
+            for p in ch.get("add_predecessors") or []:
+                rid = _resolve_ref(p, temp_to_real_id)
+                if rid is None:
+                    unresolved_deps.append(f"predecessor '{p}'")
+                else:
+                    preds.append(rid)
+
+            succs: List[int] = []
+            for s in ch.get("add_successors") or []:
+                rid = _resolve_ref(s, temp_to_real_id)
+                if rid is None:
+                    unresolved_deps.append(f"successor '{s}'")
+                else:
+                    succs.append(rid)
+
+            if unresolved_deps:
+                errors.append(
+                    f"  [ERROR updating #{wid}] Unresolved dependency refs: {', '.join(unresolved_deps)}"
+                )
+                continue
+
             if "iteration_name" in ch:
-                ensure_iteration_exists(client, proj, ch["iteration_name"])
+                _ensure_op_iteration(
+                    proj,
+                    ch["iteration_name"],
+                    ch.get("iteration_start_date"),
+                    ch.get("iteration_finish_date"),
+                )
 
             fields = {
                 k: ch[k]
@@ -842,21 +1221,6 @@ def commit_update_set(
                 )
                 if k in ch
             }
-            resolved_parent = (
-                _resolve_ref(ch["parent_ref"], temp_to_real_id)
-                if "parent_ref" in ch
-                else None
-            )
-            preds = [
-                rid
-                for p in (ch.get("add_predecessors") or [])
-                if (rid := _resolve_ref(p, temp_to_real_id)) is not None
-            ]
-            succs = [
-                rid
-                for s in (ch.get("add_successors") or [])
-                if (rid := _resolve_ref(s, temp_to_real_id)) is not None
-            ]
 
             patch_work_item(
                 client,
@@ -868,16 +1232,32 @@ def commit_update_set(
                 clear_parent=bool(ch.get("clear_parent", False)),
                 add_predecessor_ids=preds or None,
                 add_successor_ids=succs or None,
+                ensure_iteration=False,
             )
+            completed_updates.add(u_idx)
             results.append(f"  [UPDATED] {op.get('work_item_type', 'Item')} #{wid} -> {ch}")
         except Exception as exc:
             errors.append(f"  [ERROR updating #{wid}] {exc}")
 
+    if warnings:
+        deduped_warnings = list(dict.fromkeys(warnings))
+        results.append("\nWarnings:")
+        results.extend(f"  ⚠️ {w}" for w in deduped_warnings)
+
     if errors:
+        plan["progress"] = {
+            "created": temp_to_real_id,
+            "linked": sorted(completed_links),
+            "updated": sorted(completed_updates),
+        }
+        store.put(plan_id, plan, tenant_key=tenant_key)
         results.append("\nErrors encountered:")
         results.extend(errors)
-        results.append("\nPlan retained in cache only if you need to inspect; re-run preview before retrying.")
-        store.delete(plan_id)
+        results.append(
+            f"\nPlan '{plan_id}' retained with progress checkpointed. "
+            f"Call ado_commit_update_set('{plan_id}') to retry only the failed/remaining "
+            "operations without duplicating created items, or run ado_preview_rebalance for a fresh plan."
+        )
         return "\n".join(results)
 
     store.delete(plan_id)

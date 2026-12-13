@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import base64
+import logging
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Sequence
 from urllib.parse import quote
 
 import httpx
 
-from ado_mcp.context import resolve_ado_config, resolve_assigned_to
+from ado_mcp.context import resolve_ado_config, resolve_assigned_to, resolve_today
+
+logger = logging.getLogger(__name__)
 
 API_VERSION = "7.1"
 COMMENTS_API_VERSION = "7.1-preview.4"
 
 CLOSED_STATES = frozenset({"Closed", "Removed", "Done"})
+COMPLETED_WORK_STATES = frozenset({"Closed", "Done"})
 
 HIERARCHY_PARENT_REL = "System.LinkTypes.Hierarchy-Reverse"
 HIERARCHY_CHILD_REL = "System.LinkTypes.Hierarchy-Forward"
@@ -75,7 +79,7 @@ def extract_id_from_url(url: str) -> Optional[int]:
 
 def current_or_previous_sunday(ref_date: Optional[date] = None) -> date:
     """Returns the Sunday that starts the Sunday-Saturday week containing ref_date."""
-    d = ref_date or date.today()
+    d = ref_date or resolve_today()
     # Python weekday(): Mon=0 .. Sat=5, Sun=6 -> days since Sunday = (weekday + 1) % 7
     days_since_sun = (d.weekday() + 1) % 7
     return d - timedelta(days=days_since_sun)
@@ -83,7 +87,7 @@ def current_or_previous_sunday(ref_date: Optional[date] = None) -> date:
 
 def next_sunday(ref_date: Optional[date] = None) -> date:
     """Returns ref_date if it is a Sunday, otherwise the upcoming Sunday."""
-    d = ref_date or date.today()
+    d = ref_date or resolve_today()
     days_until_sun = (6 - d.weekday()) % 7
     return d + timedelta(days=days_until_sun)
 
@@ -214,20 +218,32 @@ def hydrate_work_item(
 
 
 def list_projects(client: httpx.Client) -> List[Dict[str, Any]]:
-    url = f"{org_url()}/_apis/projects?api-version={API_VERSION}"
-    resp = client.get(url, headers=auth_headers())
-    raise_for_ado_status(resp, "list_projects")
-    projects = []
-    for p in resp.json().get("value", []):
-        projects.append(
-            {
-                "id": p.get("id"),
-                "name": p.get("name"),
-                "description": p.get("description") or "",
-                "state": p.get("state"),
-                "visibility": p.get("visibility"),
-            }
-        )
+    projects: List[Dict[str, Any]] = []
+    continuation_token: Optional[str] = None
+    seen_tokens: set[str] = set()
+
+    for _ in range(100):
+        url = f"{org_url()}/_apis/projects?api-version={API_VERSION}"
+        if continuation_token:
+            url += f"&continuationToken={quote(continuation_token, safe='')}"
+        resp = client.get(url, headers=auth_headers())
+        raise_for_ado_status(resp, "list_projects")
+        for p in resp.json().get("value", []):
+            projects.append(
+                {
+                    "id": p.get("id"),
+                    "name": p.get("name"),
+                    "description": p.get("description") or "",
+                    "state": p.get("state"),
+                    "visibility": p.get("visibility"),
+                }
+            )
+        next_token = (resp.headers.get("x-ms-continuationtoken") or "").strip()
+        if not next_token or next_token in seen_tokens:
+            break
+        seen_tokens.add(next_token)
+        continuation_token = next_token
+
     return projects
 
 
@@ -280,8 +296,7 @@ def fetch_raw_work_item(client: httpx.Client, project: str, work_item_id: int) -
 def fetch_work_item_comments(client: httpx.Client, project: str, work_item_id: int) -> List[Dict[str, Any]]:
     url = f"{project_api_url(project)}/wit/workItems/{work_item_id}/comments?api-version={COMMENTS_API_VERSION}"
     resp = client.get(url, headers=auth_headers())
-    if not resp.is_success:
-        return []
+    raise_for_ado_status(resp, f"fetch_work_item_comments(#{work_item_id})")
     comments = []
     for c in resp.json().get("comments", []):
         comments.append(
@@ -302,33 +317,65 @@ def get_completed_state_for_type(client: httpx.Client, project: str, work_item_t
         f"{quote(work_item_type, safe='')}/states?api-version={API_VERSION}"
     )
     resp = client.get(url, headers=auth_headers())
-    if resp.is_success:
-        states = resp.json().get("value", [])
-        for st in states:
-            if st.get("category") == "Completed" and st.get("name"):
-                return str(st["name"])
-    return "Closed"
+    raise_for_ado_status(resp, f"get_completed_state_for_type({project}, {work_item_type})")
+    states = resp.json().get("value", [])
+    for st in states:
+        if st.get("category") == "Completed" and st.get("name"):
+            return str(st["name"])
+    raise ADOError(
+        f"No Completed-category state found for work item type '{work_item_type}' in project '{project}'. "
+        "Pass done_state explicitly."
+    )
+
+
+def _flatten_iteration_nodes(
+    children: List[Dict[str, Any]],
+    project: str,
+    parent_rel: str = "",
+) -> List[Dict[str, Any]]:
+    """Recursively flattens nested iteration nodes, skipping pure undated folder containers."""
+    flattened: List[Dict[str, Any]] = []
+    for node in children:
+        name = str(node.get("name") or "").strip()
+        if not name:
+            continue
+        rel_path = f"{parent_rel}\\{name}" if parent_rel else name
+        attrs = node.get("attributes") or {}
+        has_dates = bool(attrs.get("startDate") or attrs.get("finishDate"))
+        sub_children = node.get("children") or []
+
+        entry = dict(node)
+        entry["relative_path"] = rel_path
+        entry["iteration_path"] = f"{project}\\{rel_path}"
+
+        if sub_children:
+            if has_dates:
+                flattened.append(entry)
+            flattened.extend(_flatten_iteration_nodes(sub_children, project, parent_rel=rel_path))
+        else:
+            flattened.append(entry)
+    return flattened
 
 
 def get_iteration_nodes(client: httpx.Client, project: str) -> List[Dict[str, Any]]:
-    """Fetches raw iteration classification nodes sorted chronologically."""
-    url = f"{project_api_url(project)}/wit/classificationnodes/Iterations?$depth=2&api-version={API_VERSION}"
+    """Fetches flattened iteration classification nodes (including nested sprints) sorted chronologically."""
+    url = f"{project_api_url(project)}/wit/classificationnodes/Iterations?$depth=10&api-version={API_VERSION}"
     resp = client.get(url, headers=auth_headers())
     raise_for_ado_status(resp, f"get_iteration_nodes({project})")
     root = resp.json()
-    children = root.get("children") or []
-    children.sort(
+    flattened = _flatten_iteration_nodes(root.get("children") or [], project)
+    flattened.sort(
         key=lambda c: (
             (c.get("attributes") or {}).get("startDate") or "9999-12-31",
-            c.get("name", ""),
+            c.get("relative_path") or c.get("name", ""),
         )
     )
-    return children
+    return flattened
 
 
 def get_project_iterations(client: httpx.Client, project: str) -> List[str]:
-    """Returns ordered iteration paths (e.g. ['MyProject\\Iteration 1', ...])."""
-    return [f"{project}\\{c['name']}" for c in get_iteration_nodes(client, project)]
+    """Returns ordered iteration paths (e.g. ['MyProject\\Iteration 1', 'MyProject\\Release 1\\Sprint 1'])."""
+    return [c["iteration_path"] for c in get_iteration_nodes(client, project)]
 
 
 def classify_iteration_timeframe(
@@ -336,7 +383,7 @@ def classify_iteration_timeframe(
     finish_iso: Optional[str],
     today: Optional[date] = None,
 ) -> str:
-    ref = today or date.today()
+    ref = today or resolve_today()
     s = parse_ado_date(start_iso)
     f = parse_ado_date(finish_iso)
     if s and f:
@@ -348,25 +395,98 @@ def classify_iteration_timeframe(
     return "undated"
 
 
-def subscribe_team_to_iteration(client: httpx.Client, project: str, identifier: str) -> None:
-    """Adds the iteration GUID to the default project team so it shows on Sprint boards."""
-    team_name = f"{project} Team"
+def get_default_team_name(client: httpx.Client, project: str) -> Optional[str]:
+    """Looks up the project's real default team name from Azure DevOps project metadata."""
+    url = f"{org_url()}/_apis/projects/{quote(project, safe='')}?api-version={API_VERSION}"
+    try:
+        resp = client.get(url, headers=auth_headers())
+    except Exception as exc:
+        logger.warning("Failed to fetch project metadata for '%s': %s", project, exc)
+        return None
+    if not resp.is_success:
+        return None
+    default_team = resp.json().get("defaultTeam") or {}
+    name = default_team.get("name") or default_team.get("id")
+    return str(name) if name else None
+
+
+def subscribe_team_to_iteration(
+    client: httpx.Client,
+    project: str,
+    identifier: str,
+    *,
+    team_name: Optional[str] = None,
+) -> Optional[str]:
+    """
+    Adds the iteration GUID to the project's default team so it shows on Sprint boards.
+    Returns None on success (including 409 already-subscribed), or a warning string on failure.
+    """
+    resolved_team = team_name or get_default_team_name(client, project) or f"{project} Team"
     team_url = (
-        f"{org_url()}/{quote(project, safe='')}/{quote(team_name, safe='')}"
+        f"{org_url()}/{quote(project, safe='')}/{quote(resolved_team, safe='')}"
         f"/_apis/work/teamsettings/iterations?api-version={API_VERSION}"
     )
-    # 409 Conflict is expected if already subscribed; ignore non-fatal errors here
-    client.post(team_url, headers=auth_headers(), json={"id": identifier})
+    resp = client.post(team_url, headers=auth_headers(), json={"id": identifier})
+    if resp.is_success or resp.status_code == 409:
+        return None
+
+    detail = ""
+    try:
+        body = resp.json()
+        detail = body.get("message") or str(body)
+    except Exception:
+        detail = resp.text[:300]
+    warning = (
+        f"Sprint board subscription failed for team '{resolved_team}' in project '{project}' "
+        f"(iteration {identifier}): HTTP {resp.status_code} {detail}".strip()
+    )
+    logger.warning(warning)
+    return warning
 
 
-def ensure_iteration_exists(client: httpx.Client, project: str, iteration_name: str) -> str:
+def _ensure_parent_iteration_containers(
+    client: httpx.Client,
+    project: str,
+    parent_parts: Sequence[str],
+) -> None:
+    """Ensures intermediate folder nodes exist for nested iteration paths (e.g. Release 1\\Sprint 1)."""
+    prefix_segments: List[str] = []
+    for segment in parent_parts:
+        if prefix_segments:
+            encoded_parent = "/".join(quote(p, safe="") for p in prefix_segments)
+            url = (
+                f"{project_api_url(project)}/wit/classificationnodes/Iterations/"
+                f"{encoded_parent}?api-version={API_VERSION}"
+            )
+        else:
+            url = f"{project_api_url(project)}/wit/classificationnodes/Iterations?api-version={API_VERSION}"
+        resp = client.post(url, headers=auth_headers(), json={"name": segment})
+        if not resp.is_success and resp.status_code != 409:
+            raise_for_ado_status(resp, f"create_iteration_container({segment})")
+        prefix_segments.append(segment)
+
+
+def ensure_iteration_exists(
+    client: httpx.Client,
+    project: str,
+    iteration_name: str,
+    *,
+    start_date: Optional[date] = None,
+    finish_date: Optional[date] = None,
+    today: Optional[date] = None,
+    backfill_undated: bool = False,
+    warnings: Optional[List[str]] = None,
+) -> str:
     """
-    Creates an iteration node (or backfills dates on an existing undated node)
-    using a strict 7-day Sunday-to-Saturday schedule anchored after the latest dated iteration
-    (or the current Sunday-Saturday week if no dated iterations exist yet).
+    Ensures an iteration node exists (supporting both flat and nested paths like 'Release 1\\Sprint 1').
+    When creating a missing node, uses explicit start_date/finish_date if supplied, otherwise anchors
+    a 7-day Sunday-Saturday sprint strictly in the current or future week (never in the past).
+    Existing undated nodes are left untouched unless backfill_undated=True.
     """
+    rel_path = iteration_name.strip("\\")
     nodes = get_iteration_nodes(client, project)
-    full_path = f"{project}\\{iteration_name}"
+    full_path = f"{project}\\{rel_path}"
+    ref = today or resolve_today()
 
     latest_finish: Optional[date] = None
     for node in nodes:
@@ -375,41 +495,63 @@ def ensure_iteration_exists(client: httpx.Client, project: str, iteration_name: 
         if f_date and (latest_finish is None or f_date > latest_finish):
             latest_finish = f_date
 
-    if latest_finish is not None:
+    if start_date is not None and finish_date is not None:
+        start_sun = start_date
+        finish_sat = finish_date
+    elif latest_finish is not None and latest_finish >= ref:
         candidate = latest_finish + timedelta(days=1)
         start_sun = next_sunday(candidate)
+        finish_sat = start_sun + timedelta(days=6)
     else:
-        start_sun = current_or_previous_sunday()
+        start_sun = current_or_previous_sunday(ref)
+        finish_sat = start_sun + timedelta(days=6)
 
-    finish_sat = start_sun + timedelta(days=6)
     date_attributes = {
         "startDate": format_ado_iso(start_sun),
         "finishDate": format_ado_iso(finish_sat),
     }
 
     for node in nodes:
-        if node.get("name") == iteration_name:
+        node_rel = node.get("relative_path") or node.get("name")
+        if node_rel == rel_path:
             attrs = node.get("attributes") or {}
-            if not attrs.get("startDate") or not attrs.get("finishDate"):
+            if backfill_undated and (not attrs.get("startDate") or not attrs.get("finishDate")):
+                encoded_rel = "/".join(quote(p, safe="") for p in rel_path.split("\\") if p)
                 patch_url = (
                     f"{project_api_url(project)}/wit/classificationnodes/Iterations/"
-                    f"{quote(iteration_name, safe='')}?api-version={API_VERSION}"
+                    f"{encoded_rel}?api-version={API_VERSION}"
                 )
                 r = client.patch(
                     patch_url, headers=auth_headers(), json={"attributes": date_attributes}
                 )
-                raise_for_ado_status(r, f"patch_iteration({iteration_name})")
+                raise_for_ado_status(r, f"patch_iteration({rel_path})")
             if node.get("identifier"):
-                subscribe_team_to_iteration(client, project, node["identifier"])
+                warn = subscribe_team_to_iteration(client, project, node["identifier"])
+                if warn and warnings is not None:
+                    warnings.append(warn)
             return full_path
 
-    url = f"{project_api_url(project)}/wit/classificationnodes/Iterations?api-version={API_VERSION}"
-    payload = {"name": iteration_name, "attributes": date_attributes}
+    parts = [p for p in rel_path.split("\\") if p]
+    if len(parts) > 1:
+        _ensure_parent_iteration_containers(client, project, parts[:-1])
+        encoded_parent = "/".join(quote(p, safe="") for p in parts[:-1])
+        url = (
+            f"{project_api_url(project)}/wit/classificationnodes/Iterations/"
+            f"{encoded_parent}?api-version={API_VERSION}"
+        )
+        leaf_name = parts[-1]
+    else:
+        url = f"{project_api_url(project)}/wit/classificationnodes/Iterations?api-version={API_VERSION}"
+        leaf_name = rel_path
+
+    payload = {"name": leaf_name, "attributes": date_attributes}
     resp = client.post(url, headers=auth_headers(), json=payload)
-    raise_for_ado_status(resp, f"create_iteration({iteration_name})")
+    raise_for_ado_status(resp, f"create_iteration({rel_path})")
     created = resp.json()
     if created.get("identifier"):
-        subscribe_team_to_iteration(client, project, created["identifier"])
+        warn = subscribe_team_to_iteration(client, project, created["identifier"])
+        if warn and warnings is not None:
+            warnings.append(warn)
     return full_path
 
 
@@ -479,6 +621,9 @@ def create_work_item(
     parent_id: Optional[int] = None,
     predecessor_ids: Optional[Sequence[int]] = None,
     successor_ids: Optional[Sequence[int]] = None,
+    *,
+    ensure_iteration: bool = True,
+    warnings: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     fields = dict(fields)
     resolved_assignee = resolve_assigned_to(fields.get("assigned_to"))
@@ -488,9 +633,9 @@ def create_work_item(
         fields["assigned_to"] = str(resolved_assignee).strip()
 
     iteration_path = fields.get("iteration_path")
-    if iteration_path and "\\" in iteration_path:
+    if ensure_iteration and iteration_path and "\\" in iteration_path:
         iter_name = iteration_path.split("\\", 1)[1]
-        ensure_iteration_exists(client, project, iter_name)
+        ensure_iteration_exists(client, project, iter_name, warnings=warnings)
 
     patch_doc = build_field_patches(fields, work_item_type=work_item_type)
     if parent_id:
@@ -548,12 +693,15 @@ def patch_work_item(
     remove_predecessor_ids: Optional[Sequence[int]] = None,
     add_successor_ids: Optional[Sequence[int]] = None,
     remove_successor_ids: Optional[Sequence[int]] = None,
+    *,
+    ensure_iteration: bool = True,
+    warnings: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     fields = dict(fields or {})
     iteration_path = fields.get("iteration_path")
-    if iteration_path and "\\" in iteration_path:
+    if ensure_iteration and iteration_path and "\\" in iteration_path:
         iter_name = iteration_path.split("\\", 1)[1]
-        ensure_iteration_exists(client, project, iter_name)
+        ensure_iteration_exists(client, project, iter_name, warnings=warnings)
 
     needs_relation_inspection = bool(
         parent_id is not None
