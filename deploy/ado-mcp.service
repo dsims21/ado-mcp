@@ -1,0 +1,23 @@
+[Unit]
+Description=Azure DevOps Agile Organizer & Rebalancer MCP Server (Streamable HTTP)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ado-mcp
+Group=ado-mcp
+WorkingDirectory=/opt/ado-mcp
+EnvironmentFile=/etc/ado-mcp/ado-mcp.env
+ExecStart=/opt/ado-mcp/.venv/bin/ado-mcp --transport streamable-http --host 127.0.0.1 --port 8000 --path /mcp
+Restart=on-failure
+RestartSec=3
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/cache/ado-mcp
+
+[Install]
+WantedBy=multi-user.target

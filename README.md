@@ -1,0 +1,124 @@
+# Azure DevOps Agile Organizer & Sprint Rebalancer (`ado-mcp`)
+
+A multi-tenant Model Context Protocol (MCP) server for **Azure DevOps REST API v7.1** that lets Claude (or any MCP client) discover projects, track deadlines, decompose goals into child tasks, update and complete work items, and rebalance weekly Sunday–Saturday sprints within caller-defined capacity budgets.
+
+Designed with **zero hardcoded personal defaults**: a single hosted instance can safely serve multiple users across completely separate Azure DevOps organizations, with every caller supplying their own organization, PAT, assignee preferences, and weekly hour budgets per request.
+
+Supports both **Streamable HTTP** (for multi-tenant or self-hosted remote deployments behind HTTPS) and **stdio** (for local CLI/desktop MCP integrations).
+
+## Tools Exposed
+
+### Read & Discovery
+* `ado_list_projects()` — Lists accessible projects in the caller's Azure DevOps organization.
+* `ado_get_board_state(projects, include_done=False, include_descriptions=False)` — Reads work items, assignees, hours, priority, due/target dates, tags, Sunday–Saturday iteration schedules (`past`/`current`/`future`), dependency links, and a sorted `upcoming_deadlines` list.
+* `ado_get_work_item(project, work_item_id, include_comments=True)` — Fetches full item details, assignee, description, acceptance criteria, relations, and discussion comments.
+
+### Agile Day-to-Day Management
+* `ado_create_work_item(...)` — Creates any work item type (`Epic`, `Feature`, `User Story`, `Issue`, `Task`) with optional hours, dates, priority, tags, `assigned_to` (unassigned by default), parent, and dependency links.
+* `ado_update_work_item(...)` — Updates fields, state, priority/`stack_rank`, dates, tags, `assigned_to` (pass `""` to unassign), parent (safely replacing any prior parent), or predecessor/successor links.
+* `ado_complete_work_item(project, work_item_id, completed_work=None, comment=None, done_state=None)` — Auto-detects the project's canonical completion state (`Closed` / `Done`), zeroes `RemainingWork`, logs `CompletedWork`, and appends an optional closing comment.
+* `ado_split_work_item(project, parent_work_item_id, subtasks, chain_sequentially=False, assigned_to=None, ...)` — Breaks a large Epic/Feature/User Story/Task into smaller child Tasks (optionally chaining them sequentially with Predecessor/Successor dependencies).
+* `ado_add_comment(project, work_item_id, text)` — Appends a progress note or update to discussion history.
+
+### Capacity-Aware Weekly Rebalancer
+* `ado_preview_rebalance(weekly_caps, mutations=None, global_weekly_limit=None, start_iteration=None)` — Simulates creating, updating, closing, reordering, or re-parenting items; packs open Tasks into current/future Sunday–Saturday iterations within each project's weekly hour cap; flags deadline risks; and caches a tenant-scoped `plan_id`.
+* `ado_commit_update_set(plan_id)` — Commits a staged plan (verified against the caller's tenant fingerprint) to Azure DevOps, creating missing iterations, creating items in hierarchy order, wiring dependencies, safely re-parenting, and patching fields/states.
+
+---
+
+## Connecting from Claude (Shared Multi-Tenant Server)
+
+Claude Custom Connectors support encrypted request headers from a pre-approved standard header set (`Authorization`, `X-API-Key`, `X-Auth-Token`) while blocking arbitrary unapproved custom header names. To work seamlessly across **claude.ai web, Claude Desktop, Claude mobile, and Cowork** with zero header-approval friction:
+
+1. **Generate an Azure DevOps PAT** in your Azure DevOps organization (**User settings → Personal access tokens → + New Token**) with:
+   * **Work Items:** `Read & write`
+   * **Project and Team:** `Read & write`
+2. **Add a Custom Connector in Claude** (**Customize → Connectors → + Add → Add custom connector**):
+   * **Name:** `Azure DevOps Organizer`
+   * **Remote MCP Server URL:** `https://mcp.example.com/orgs/<your-ado-org>/mcp`
+   * **Sign-in method:** `API key`
+     * **Send as:** `Authorization: Bearer`
+     * **Value:** `<server-invite-token>` *(provided by the server operator)*
+   * **Other options → Add extra header:**
+     * **Header name:** `X-API-Key`
+     * **Header value:** `<your-ADO-PAT>`
+3. *(Optional)* **Set your personal defaults in Claude Preferences or Project Instructions:**
+   Because the server intentionally stores no personal defaults, tell Claude your preferred owner and weekly hour budget in **Settings → Personal Preferences** (or a Claude Project's instructions), for example:
+   > *"When creating Azure DevOps work items, set `assigned_to` to `Alex Rivera <alex@example.com>`. When rebalancing sprints, cap my weekly budget at 15 hours."*
+
+   If omitted, new work items are created unassigned and rebalancing uses whatever `weekly_caps` you request.
+
+### Connecting from Claude Code CLI
+
+Claude Code supports both the `/orgs/<org>/mcp` path and optional `X-ADO-*` headers:
+
+```bash
+claude mcp add --transport http ado-organizer https://mcp.example.com/orgs/<your-ado-org>/mcp \
+  --header "Authorization: Bearer <server-invite-token>" \
+  --header "X-API-Key: <your-ADO-PAT>" \
+  --header "X-ADO-Assigned-To: Alex Rivera <alex@example.com>"
+```
+
+*(You can also target `https://mcp.example.com/mcp` and pass `--header "X-ADO-Org: <your-ado-org>"` instead of putting the org in the URL.)*
+
+---
+
+## Hosting & Local Setup
+
+### 1. Create a Virtual Environment & Install
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+```
+
+### 2. Host Remotely (Multi-Tenant Streamable HTTP)
+
+Leave `ADO_ORG` and `ADO_PAT` **unset** on the server so it stores zero Azure DevOps credentials. Issue each user a revocable server invite token via `MCP_AUTH_TOKENS` (optional `label:token` format makes revoking individual users easy):
+
+```bash
+export MCP_TRANSPORT=streamable-http
+export MCP_HOST=127.0.0.1
+export MCP_PORT=8000
+export MCP_PATH=/mcp
+export MCP_AUTH_TOKENS="owner:$(openssl rand -hex 32),friend1:$(openssl rand -hex 32)"
+export MCP_ALLOWED_HOSTS="mcp.example.com,127.0.0.1:*,localhost:*"
+export MCP_ALLOWED_ORIGINS="https://claude.ai,https://mcp.example.com,http://127.0.0.1:*,http://localhost:*"
+
+ado-mcp
+```
+
+* Health check: `GET /health` (unauthenticated, returns `{"status": "ok", ...}`)
+* Multi-tenant MCP endpoint: `POST /orgs/<org>/mcp`
+* Single-tenant / header-routed MCP endpoint: `POST /mcp`
+
+> **PAT-Only Mode (Optional):** If you run the server on a private network or behind your own access gateway and want callers to pass *only* their Azure DevOps PAT (`Authorization: Bearer <ADO_PAT>` or `X-API-Key: <ADO_PAT>`), set `MCP_REQUIRE_SERVER_TOKEN=false`. On the public internet, keeping `MCP_AUTH_TOKENS` enabled is strongly recommended to prevent unauthorized proxy traffic.
+
+Deployment templates are included in [deploy/Caddyfile](deploy/Caddyfile) and [deploy/ado-mcp.service](deploy/ado-mcp.service).
+
+### 3. Run Locally (`stdio`)
+
+For single-user local MCP clients (Claude Desktop `claude_desktop_config.json`, Claude Code, Cursor, etc.), `ADO_ORG` and `ADO_PAT` environment variables continue to work as a fallback:
+
+```bash
+ADO_ORG=<your-ado-org> ADO_PAT=<your-ado-pat> python ado-mcp.py
+```
+
+---
+
+## Security Model
+
+* **Zero credential persistence:** Caller PATs live strictly in memory inside a Python `ContextVar` for the duration of a single HTTP request and are reset in a `finally` block.
+* **Tenant-scoped staged plans:** `ado_preview_rebalance` generates 128-bit `plan_id` tokens bound to a non-reversible SHA-256 fingerprint of `(org, pat)`. Raw PATs are never written to disk, and `staged_plans.json` is written with `0600` permissions (or set `ADO_STAGED_PLANS_PATH=""` for memory-only storage).
+* **SSRF & query-string protection:** Organization names are validated against a strict allowlist (`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`, rejecting `..`), DNS-rebinding `Host`/`Origin` validation is enabled by default, and secrets in URL query strings are rejected with HTTP `400`.
+
+## Running Tests
+
+```bash
+pytest -v
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
