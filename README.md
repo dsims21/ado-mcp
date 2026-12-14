@@ -11,17 +11,17 @@ Supports both **Streamable HTTP** (for multi-tenant or self-hosted remote deploy
 ### Read & Discovery
 * `ado_list_projects()` — Lists all accessible projects in the caller's Azure DevOps organization (following continuation tokens).
 * `ado_get_board_state(projects, include_done=False, include_descriptions=False, timezone=None)` — Reads work items, assignees, hours, priority, due/target dates, tags, Sunday–Saturday iteration schedules (`past`/`current`/`future`, including nested iterations), dependency links, and a sorted `upcoming_deadlines` list.
-* `ado_get_work_item(project, work_item_id, include_comments=True)` — Fetches full item details, assignee, description, acceptance criteria, relations, and discussion comments (surfacing `comments_error` if comment retrieval fails).
+* `ado_get_work_item(project, work_item_id, include_comments=True)` — Fetches full item details, assignee, description (with `description_format`: `"markdown"` or `"html"`), acceptance criteria, relations, and discussion comments (surfacing `comments_error` if comment retrieval fails).
 
 ### Agile Day-to-Day Management
-* `ado_create_work_item(...)` — Creates any work item type (`Epic`, `Feature`, `User Story`, `Issue`, `Task`) with optional hours, dates, priority, tags, `assigned_to` (unassigned by default), parent, and dependency links.
-* `ado_update_work_item(...)` — Updates fields, state, priority/`stack_rank`, dates, tags, `assigned_to` (pass `""` to unassign), parent (safely replacing any prior parent), or predecessor/successor links.
+* `ado_create_work_item(...)` — Creates any work item type (`Epic`, `Feature`, `User Story`, `Issue`, `Task`, `Bug`, etc.) with native Markdown descriptions by default (`description_format="markdown"`, or `"html"` to override), optional hours, dates, priority, tags, `assigned_to` (unassigned by default), parent, and dependency links.
+* `ado_update_work_item(...)` — Updates fields, Markdown/HTML descriptions (`description_format="markdown"` default when updating `description`; omitted descriptions leave legacy HTML untouched), state, priority/`stack_rank`, dates, tags, `assigned_to` (pass `""` to unassign), parent (safely replacing any prior parent), or predecessor/successor links.
 * `ado_complete_work_item(project, work_item_id, completed_work=None, comment=None, done_state=None)` — Auto-detects the project's canonical completion state (`Closed` / `Done`), zeroes `RemainingWork`, logs `CompletedWork`, and appends an optional closing comment.
-* `ado_split_work_item(project, parent_work_item_id, subtasks, chain_sequentially=False, assigned_to=None, ...)` — Validates all subtasks upfront and breaks a large Epic/Feature/User Story/Task into smaller child Tasks (optionally chaining them sequentially with Predecessor/Successor dependencies).
+* `ado_split_work_item(project, parent_work_item_id, subtasks, chain_sequentially=False, assigned_to=None, description_format="markdown", ...)` — Validates all subtasks upfront and breaks a large Epic/Feature/User Story/Task into smaller child items with Markdown descriptions by default (optionally chaining them sequentially with Predecessor/Successor dependencies).
 * `ado_add_comment(project, work_item_id, text)` — Appends a progress note or update to discussion history.
 
 ### Capacity-Aware Weekly Rebalancer
-* `ado_preview_rebalance(weekly_caps, mutations=None, global_weekly_limit=None, start_iteration=None, timezone=None)` — Simulates creating, updating, closing, reordering, or re-parenting items; packs open Tasks into current/future Sunday–Saturday iterations within each project's weekly hour cap; flags deadline and capacity risks; and caches a tenant-scoped `plan_id`.
+* `ado_preview_rebalance(weekly_caps, mutations=None, global_weekly_limit=None, start_iteration=None, timezone=None)` — Simulates creating, updating (including Markdown/HTML descriptions), closing, reordering, or re-parenting items; packs open Tasks into current/future Sunday–Saturday iterations within each project's weekly hour cap; flags deadline and capacity risks; and caches a tenant-scoped `plan_id`.
 * `ado_commit_update_set(plan_id)` — Commits a staged plan (verified against the caller's tenant fingerprint) to Azure DevOps, creating missing iterations with preview-exact dates, creating items in parent-before-child topological order, wiring dependencies, safely re-parenting, and patching fields/states. Partial failures retain the plan with checkpointed progress so retrying skips already-completed writes without duplicating items.
 
 ---

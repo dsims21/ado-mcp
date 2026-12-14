@@ -21,6 +21,7 @@ from ado_mcp.ado_client import (
     DEPENDENCY_PRED_REL,
     DEPENDENCY_SUCC_REL,
     HIERARCHY_PARENT_REL,
+    build_field_patches,
     create_work_item,
     current_or_previous_sunday,
     ensure_iteration_exists,
@@ -28,6 +29,7 @@ from ado_mcp.ado_client import (
     get_iteration_nodes,
     hydrate_work_item,
     list_projects,
+    normalize_field_format,
     patch_work_item,
     subscribe_team_to_iteration,
 )
@@ -1510,4 +1512,422 @@ def test_list_projects_follows_continuation_token() -> None:
         projects = list_projects(client)
     assert [p["name"] for p in projects] == ["ProjOne", "ProjTwo"]
     assert len(seen_urls) == 2
+
+
+def test_markdown_description_create_across_work_item_types(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Creating Epics, Features, User Stories, Issues, and Tasks defaults description to Markdown."""
+    captured: List[tuple[str, List[Dict[str, Any]]]] = []
+    next_id = 700
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal next_id
+        body = json.loads(request.content.decode("utf-8"))
+        captured.append((str(request.url), body))
+        next_id += 1
+        desc = next((op["value"] for op in body if op["path"] == "/fields/System.Description"), "")
+        fmt = next(
+            (op["value"] for op in body if op["path"] == "/multilineFieldsFormat/System.Description"),
+            None,
+        )
+        raw = _make_raw_item(next_id, "MD Item")
+        raw["fields"]["System.Description"] = desc
+        if fmt:
+            raw["multilineFieldsFormat"] = {"System.Description": fmt.lower()}
+        return httpx.Response(200, json=raw)
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        "ado_mcp.server.httpx.Client",
+        lambda *args, **kwargs: orig_client(transport=httpx.MockTransport(handler)),
+    )
+
+    md_body = "## Overview\n\n- Bullet 1\n- Bullet 2\n\n> Quoted context"
+    for wi_type in ("Epic", "Feature", "User Story", "Issue", "Task"):
+        res = json.loads(
+            ado_create_work_item(
+                project="SampleProject",
+                title=f"My {wi_type}",
+                work_item_type=wi_type,
+                description=md_body,
+            )
+        )
+        assert res["status"] == "created"
+        assert res["work_item"]["description"] == md_body
+        assert res["work_item"]["description_format"] == "markdown"
+
+        _, ops = captured[-1]
+        assert {"op": "add", "path": "/fields/System.Description", "value": md_body} in ops
+        assert {
+            "op": "add",
+            "path": "/multilineFieldsFormat/System.Description",
+            "value": "Markdown",
+        } in ops
+
+
+def test_description_format_html_override_and_omitted_description() -> None:
+    """HTML override omits /multilineFieldsFormat; omitted description never touches field format."""
+    assert normalize_field_format(None) == "Markdown"
+    assert normalize_field_format("markdown") == "Markdown"
+    assert normalize_field_format("MARKDOWN") == "Markdown"
+    assert normalize_field_format("html") == "Html"
+    assert normalize_field_format("HTML") == "Html"
+    with pytest.raises(ValueError, match="Invalid description_format"):
+        normalize_field_format("rst")
+
+    # 1. Explicit HTML override writes System.Description without /multilineFieldsFormat
+    html_ops = build_field_patches(
+        {"title": "Legacy HTML", "description": "<p>Hello</p>", "description_format": "html"}
+    )
+    assert {"op": "add", "path": "/fields/System.Description", "value": "<p>Hello</p>"} in html_ops
+    assert not any(op["path"] == "/multilineFieldsFormat/System.Description" for op in html_ops)
+
+    # 2. Omitting description (even with default description_format='markdown') never emits multilineFieldsFormat
+    state_only_ops = build_field_patches({"state": "Active", "description_format": "markdown"})
+    assert state_only_ops == [{"op": "add", "path": "/fields/System.State", "value": "Active"}]
+
+    # 3. Invalid description_format fails fast even when description is omitted
+    with pytest.raises(ValueError, match="Invalid description_format"):
+        build_field_patches({"state": "Active", "description_format": "plaintext"})
+
+
+def test_markdown_description_update_and_invalid_format(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ado_update_work_item defaults description updates to Markdown, allows HTML opt-out, and protects untouched items."""
+    captured_patches: List[List[Dict[str, Any]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "PATCH" and "/wit/workitems/88" in str(request.url):
+            body = json.loads(request.content.decode("utf-8"))
+            captured_patches.append(body)
+            raw = _make_raw_item(88, "Story", wi_type="User Story")
+            desc = next((op["value"] for op in body if op["path"] == "/fields/System.Description"), "")
+            fmt = next(
+                (op["value"] for op in body if op["path"] == "/multilineFieldsFormat/System.Description"),
+                None,
+            )
+            raw["fields"]["System.Description"] = desc
+            if fmt:
+                raw["multilineFieldsFormat"] = {"System.Description": fmt.lower()}
+            return httpx.Response(200, json=raw)
+        return httpx.Response(404, json={"message": f"Unhandled {request.method} {request.url}"})
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        "ado_mcp.server.httpx.Client",
+        lambda *args, **kwargs: orig_client(transport=httpx.MockTransport(handler)),
+    )
+
+    # 1. Updating description defaults to Markdown
+    res_md = json.loads(
+        ado_update_work_item(
+            project="SampleProject",
+            work_item_id=88,
+            description="# Updated\n\n- Done",
+        )
+    )
+    assert res_md["work_item"]["description_format"] == "markdown"
+    assert {
+        "op": "add",
+        "path": "/multilineFieldsFormat/System.Description",
+        "value": "Markdown",
+    } in captured_patches[-1]
+
+    # 2. Updating description with description_format="html" omits /multilineFieldsFormat
+    res_html = json.loads(
+        ado_update_work_item(
+            project="SampleProject",
+            work_item_id=88,
+            description="<div>Keep HTML</div>",
+            description_format="html",
+        )
+    )
+    assert res_html["work_item"]["description_format"] == "html"
+    assert not any(
+        op["path"] == "/multilineFieldsFormat/System.Description"
+        for op in captured_patches[-1]
+    )
+
+    # 3. Updating non-description fields never emits /multilineFieldsFormat
+    ado_update_work_item(project="SampleProject", work_item_id=88, state="Active")
+    assert captured_patches[-1] == [{"op": "add", "path": "/fields/System.State", "value": "Active"}]
+
+    # 4. Invalid format raises ToolError before sending PATCH
+    patch_count_before = len(captured_patches)
+    with pytest.raises(ToolError, match="Invalid description_format"):
+        ado_update_work_item(
+            project="SampleProject",
+            work_item_id=88,
+            description="Text",
+            description_format="xml",
+        )
+    assert len(captured_patches) == patch_count_before
+
+
+def test_hydrate_work_item_exposes_description_format() -> None:
+    """hydrate_work_item reports description_format only when include_description=True."""
+    raw_md = _make_raw_item(1, "MD Epic", wi_type="Epic")
+    raw_md["fields"]["System.Description"] = "# Epic"
+    raw_md["multilineFieldsFormat"] = {"System.Description": "markdown"}
+
+    raw_html = _make_raw_item(2, "HTML Epic", wi_type="Epic")
+    raw_html["fields"]["System.Description"] = "<p>Legacy</p>"
+
+    compact = hydrate_work_item(raw_md, "SampleProject", include_description=False)
+    assert "description" not in compact
+    assert "description_format" not in compact
+
+    hydrated_md = hydrate_work_item(raw_md, "SampleProject", include_description=True)
+    assert hydrated_md["description"] == "# Epic"
+    assert hydrated_md["description_format"] == "markdown"
+
+    hydrated_html = hydrate_work_item(raw_html, "SampleProject", include_description=True)
+    assert hydrated_html["description"] == "<p>Legacy</p>"
+    assert hydrated_html["description_format"] == "html"
+
+
+def test_split_work_item_description_format_and_upfront_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ado_split_work_item propagates top-level and per-subtask description_format and validates upfront."""
+    captured_posts: List[List[Dict[str, Any]]] = []
+    next_id = 800
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal next_id
+        url = str(request.url)
+        if request.method == "GET" and "/wit/workitems/50?" in url:
+            return httpx.Response(200, json=_make_raw_item(50, "Parent Feature", wi_type="Feature", remaining=0.0))
+        if request.method == "GET" and "/classificationnodes/Iterations" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "children": [
+                        {
+                            "name": "Iteration 2",
+                            "identifier": "id-2",
+                            "attributes": {
+                                "startDate": "2026-12-06T00:00:00Z",
+                                "finishDate": "2026-12-12T00:00:00Z",
+                            },
+                        }
+                    ]
+                },
+            )
+        if request.method == "POST" and "/teamsettings/iterations" in url:
+            return httpx.Response(200, json={})
+        if request.method == "POST" and "/wit/workitems/$" in url:
+            body = json.loads(request.content.decode("utf-8"))
+            captured_posts.append(body)
+            next_id += 1
+            return httpx.Response(200, json=_make_raw_item(next_id, "Child"))
+        return httpx.Response(404, json={"message": f"Unhandled {request.method} {url}"})
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        "ado_mcp.server.httpx.Client",
+        lambda *args, **kwargs: orig_client(transport=httpx.MockTransport(handler)),
+    )
+
+    # 1. Invalid per-subtask format fails upfront with zero writes
+    with pytest.raises(ToolError, match="Invalid description_format"):
+        ado_split_work_item(
+            project="SampleProject",
+            parent_work_item_id=50,
+            subtasks=[
+                {"title": "Good", "description": "- item"},
+                {"title": "Bad", "description": "x", "description_format": "bbcode"},
+            ],
+        )
+    assert len(captured_posts) == 0
+
+    # 2. Mixed default Markdown and per-subtask HTML override
+    res = json.loads(
+        ado_split_work_item(
+            project="SampleProject",
+            parent_work_item_id=50,
+            subtasks=[
+                {"title": "Story MD", "work_item_type": "User Story", "description": "## Story\n- AC 1"},
+                {"title": "Task HTML", "description": "<p>HTML</p>", "description_format": "html"},
+                {"title": "Task No Desc"},
+            ],
+        )
+    )
+    assert res["status"] == "split_complete"
+    assert len(captured_posts) == 3
+
+    # Subtask 1: Markdown
+    assert {
+        "op": "add",
+        "path": "/multilineFieldsFormat/System.Description",
+        "value": "Markdown",
+    } in captured_posts[0]
+    # Subtask 2: HTML override
+    assert {"op": "add", "path": "/fields/System.Description", "value": "<p>HTML</p>"} in captured_posts[1]
+    assert not any(
+        op["path"] == "/multilineFieldsFormat/System.Description" for op in captured_posts[1]
+    )
+    # Subtask 3: No description -> no description or format ops
+    assert not any(
+        op["path"] in ("/fields/System.Description", "/multilineFieldsFormat/System.Description")
+        for op in captured_posts[2]
+    )
+
+
+def test_rebalance_markdown_descriptions_for_epics_stories_features_and_updates(
+    tmp_path: Path,
+) -> None:
+    """preview_rebalance + commit_update_set support Markdown and HTML overrides for creates and updates."""
+    store = PlanStore(str(tmp_path / "md_rebalance.json"))
+    recorded: List[tuple[str, str, Any]] = []
+    next_id = 900
+
+    items = [
+        _make_raw_item(10, "Existing Story", wi_type="User Story", remaining=0.0, stack_rank=1000.0),
+        _make_raw_item(11, "Existing Task", wi_type="Task", remaining=2.0, stack_rank=2000.0),
+    ]
+    nodes_response = {
+        "children": [
+            {
+                "name": "Iteration 2",
+                "identifier": "id-2",
+                "attributes": {
+                    "startDate": "2026-12-06T00:00:00Z",
+                    "finishDate": "2026-12-12T00:00:00Z",
+                },
+            }
+        ]
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal next_id
+        url = str(request.url)
+        body = json.loads(request.content.decode("utf-8")) if request.content else None
+        recorded.append((request.method, url, body))
+        if request.method == "POST" and "/wit/wiql" in url:
+            return httpx.Response(200, json={"workItems": [{"id": i["id"]} for i in items]})
+        if request.method == "GET" and "/wit/workitems?" in url:
+            return httpx.Response(200, json={"value": items})
+        if request.method == "GET" and "/classificationnodes/Iterations" in url:
+            return httpx.Response(200, json=nodes_response)
+        if request.method == "POST" and "/teamsettings/iterations" in url:
+            return httpx.Response(200, json={})
+        if request.method == "POST" and "/wit/workitems/$" in url:
+            next_id += 1
+            return httpx.Response(200, json={"id": next_id, "fields": {}})
+        if request.method == "PATCH" and "/wit/workitems/" in url:
+            return httpx.Response(200, json={"id": 10, "fields": {}})
+        return httpx.Response(404, json={"message": f"Unhandled {request.method} {url}"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        # 1. Invalid description_format returns structured ERROR without staging a plan
+        err = preview_rebalance(
+            client,
+            weekly_caps={"SampleProject": 10.0},
+            mutations=[
+                {
+                    "action": "create_epic",
+                    "project": "SampleProject",
+                    "title": "Bad Format Epic",
+                    "description": "# Nope",
+                    "description_format": "asciidoc",
+                }
+            ],
+            plan_store=store,
+            today=date(2026, 12, 11),
+        )
+        assert err.startswith("ERROR:")
+        assert "description_format" in err
+
+        # 2. Valid create_epic, create_feature, create_user_story, create_task, and update_item
+        diff = preview_rebalance(
+            client,
+            weekly_caps={"SampleProject": 10.0},
+            mutations=[
+                {
+                    "action": "create_epic",
+                    "project": "SampleProject",
+                    "temp_id": "E1",
+                    "title": "Platform Epic",
+                    "description": "# Epic Goal\n\n- Milestone 1",
+                },
+                {
+                    "action": "create_feature",
+                    "project": "SampleProject",
+                    "temp_id": "F1",
+                    "title": "Markdown Feature",
+                    "parent_ref": "E1",
+                    "description": "## Feature Details",
+                },
+                {
+                    "action": "create_user_story",
+                    "project": "SampleProject",
+                    "temp_id": "S1",
+                    "title": "Legacy HTML Story",
+                    "parent_ref": "F1",
+                    "description": "<p>HTML Story</p>",
+                    "description_format": "html",
+                },
+                {
+                    "action": "create_task",
+                    "project": "SampleProject",
+                    "temp_id": "T1",
+                    "title": "MD Task",
+                    "parent_ref": "S1",
+                    "remaining_work": 1.0,
+                    "description": "- [ ] Step 1",
+                },
+                {
+                    "action": "update_item",
+                    "project": "SampleProject",
+                    "id": 10,
+                    "description": "## Rewritten in Markdown",
+                },
+            ],
+            plan_store=store,
+            today=date(2026, 12, 11),
+        )
+        assert "Desc(markdown)" in diff
+        plan_id = [ln for ln in diff.splitlines() if ln.startswith("Staged Plan ID:")][0].split(":")[1].strip()
+        commit_out = commit_update_set(client, plan_id, plan_store=store)
+        assert "All updates committed cleanly to Azure DevOps." in commit_out
+
+    creates_by_url = [
+        (url, body) for method, url, body in recorded if method == "POST" and "/wit/workitems/$" in url
+    ]
+    assert len(creates_by_url) == 4
+    epic_ops = next(body for url, body in creates_by_url if "$Epic" in url)
+    feature_ops = next(body for url, body in creates_by_url if "$Feature" in url)
+    story_ops = next(body for url, body in creates_by_url if "$User%20Story" in url)
+    task_ops = next(body for url, body in creates_by_url if "$Task" in url)
+
+    md_format_op = {
+        "op": "add",
+        "path": "/multilineFieldsFormat/System.Description",
+        "value": "Markdown",
+    }
+    assert md_format_op in epic_ops
+    assert md_format_op in feature_ops
+    assert md_format_op in task_ops
+    assert md_format_op not in story_ops
+    assert {"op": "add", "path": "/fields/System.Description", "value": "<p>HTML Story</p>"} in story_ops
+
+    # Verify update to Story #10 sent Markdown format op
+    story_10_patches = [
+        body for method, url, body in recorded if method == "PATCH" and "/wit/workitems/10?" in url
+    ]
+    assert len(story_10_patches) == 1
+    assert md_format_op in story_10_patches[0]
+
+    # Verify Existing Task #11 (rebalanced without description edit) did NOT emit multilineFieldsFormat
+    task_11_patches = [
+        body for method, url, body in recorded if method == "PATCH" and "/wit/workitems/11?" in url
+    ]
+    for patch_ops in task_11_patches:
+        assert not any(
+            op["path"] == "/multilineFieldsFormat/System.Description" for op in patch_ops
+        )
+
 

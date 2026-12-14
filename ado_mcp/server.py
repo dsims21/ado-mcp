@@ -37,6 +37,7 @@ from ado_mcp.ado_client import (
     hydrate_work_item,
     list_projects,
     normalize_date_input,
+    normalize_field_format,
     parse_ado_date,
     patch_work_item,
 )
@@ -51,6 +52,7 @@ Use these tools to help the user organize and plan their Azure DevOps boards:
 2. For large goals or vague projects, use ado_split_work_item() to decompose a Feature, User Story, or big Task into small, actionable child Tasks (with chain_sequentially=True when order matters).
 3. For quick day-to-day updates (adding a work item, setting a due date/reminder, changing assignee/priority/order, adding a progress note, or marking an item done), use ado_create_work_item, ado_update_work_item, ado_add_comment, or ado_complete_work_item.
 4. For shifting schedules across weeks or adding/re-prioritizing multiple tasks while respecting weekly hour caps across Sunday-Saturday iterations, use ado_preview_rebalance() first, show the proposed diff and any deadline warnings to the user, and call ado_commit_update_set(plan_id) once approved.
+5. Work item descriptions (across Epics, Features, User Stories, Issues, Tasks, etc.) use native Azure DevOps Markdown by default (`description_format="markdown"`). Write clean Markdown (headings, bullet lists, checklists, code blocks) rather than raw HTML unless the user asks for HTML (`description_format="html"`).
 """.strip()
 
 mcp = MCPServer(
@@ -102,7 +104,7 @@ def ado_get_board_state(
     Args:
         projects: Exact ADO project names (e.g., ["MyProject"]).
         include_done: If True, also includes Closed/Done/Removed items. Defaults to False.
-        include_descriptions: If True, includes full System.Description HTML/text on each item.
+        include_descriptions: If True, includes full System.Description (Markdown or HTML) and description_format on each item.
         timezone: Optional IANA timezone name (e.g., "America/Los_Angeles") for computing today's date,
             iteration timeframes, and deadline countdowns. Overrides X-ADO-Timezone and ADO_TIMEZONE.
     """
@@ -190,8 +192,9 @@ def ado_get_work_item(
     include_comments: bool = True,
 ) -> str:
     """
-    Fetches full details of a single work item including its description, acceptance criteria,
-    hierarchy/dependency links, dates, tags, and discussion comments.
+    Fetches full details of a single work item including its description (and description_format:
+    'markdown' or 'html'), acceptance criteria, hierarchy/dependency links, dates, tags, and
+    discussion comments.
 
     Args:
         project: Exact ADO project name.
@@ -219,6 +222,7 @@ def ado_create_work_item(
     title: str,
     work_item_type: str = "Task",
     description: Optional[str] = None,
+    description_format: str = "markdown",
     remaining_work: Optional[float] = None,
     original_estimate: Optional[float] = None,
     priority: Optional[int] = None,
@@ -234,14 +238,16 @@ def ado_create_work_item(
     assigned_to: Optional[str] = None,
 ) -> str:
     """
-    Directly creates a single Azure DevOps work item (Epic, Feature, User Story, Issue, or Task)
-    with optional hours, deadline dates (YYYY-MM-DD), priority (1-4), tags, assignee, parent, and dependencies.
+    Directly creates a single Azure DevOps work item (Epic, Feature, User Story, Issue, Task, etc.)
+    with optional Markdown description, hours, deadline dates (YYYY-MM-DD), priority (1-4), tags,
+    assignee, parent, and dependencies.
 
     Args:
         project: Exact ADO project name.
         title: Work item title.
-        work_item_type: e.g. "Task", "User Story", "Feature", "Epic", "Issue".
-        description: Optional detailed notes or checklist (plain text or HTML).
+        work_item_type: e.g. "Task", "User Story", "Feature", "Epic", "Issue", "Bug".
+        description: Optional detailed notes, spec, or checklist. Uses native Azure DevOps Markdown by default.
+        description_format: Format for description: "markdown" (default) or "html". Applies to all work item types.
         remaining_work: Estimated hours remaining (for Tasks).
         original_estimate: Original hour estimate (defaults to remaining_work for Tasks if omitted).
         priority: Priority 1 (highest) to 4 (lowest).
@@ -260,6 +266,7 @@ def ado_create_work_item(
         fields: Dict[str, Any] = {
             "title": title,
             "description": description,
+            "description_format": description_format,
             "priority": priority,
             "due_date": due_date,
             "target_date": target_date,
@@ -304,6 +311,7 @@ def ado_update_work_item(
     title: Optional[str] = None,
     state: Optional[str] = None,
     description: Optional[str] = None,
+    description_format: str = "markdown",
     remaining_work: Optional[float] = None,
     completed_work: Optional[float] = None,
     original_estimate: Optional[float] = None,
@@ -331,7 +339,8 @@ def ado_update_work_item(
         work_item_id: Numeric ADO work item ID.
         title: New title.
         state: New state (e.g., "New", "Active", "Resolved", "Closed", "Done", "Removed").
-        description: New description.
+        description: New description. Uses native Azure DevOps Markdown by default (note: saving a field as Markdown in ADO is irreversible).
+        description_format: Format for description when updating it: "markdown" (default) or "html". Ignored if description is omitted.
         remaining_work: Updated remaining hours.
         completed_work: Updated completed hours.
         original_estimate: Updated original estimate hours.
@@ -355,6 +364,7 @@ def ado_update_work_item(
             "title": title,
             "state": state,
             "description": description,
+            "description_format": description_format,
             "remaining_work": float(remaining_work) if remaining_work is not None else None,
             "completed_work": float(completed_work) if completed_work is not None else None,
             "original_estimate": float(original_estimate) if original_estimate is not None else None,
@@ -453,6 +463,7 @@ def ado_split_work_item(
     zero_parent_remaining_work: bool = True,
     update_parent_state: Optional[str] = None,
     assigned_to: Optional[str] = None,
+    description_format: str = "markdown",
 ) -> str:
     """
     Splits a large Epic, Feature, User Story, or Task into smaller child Tasks in an Agile way.
@@ -465,7 +476,8 @@ def ado_split_work_item(
         subtasks: List of subtask dicts. Each supports:
             - title (required): str
             - remaining_work (optional, default 1.0): float
-            - description (optional): str
+            - description (optional): str (Markdown by default)
+            - description_format (optional): "markdown" or "html" (overrides top-level description_format)
             - priority (optional): int (1-4)
             - due_date (optional): YYYY-MM-DD
             - target_date (optional): YYYY-MM-DD
@@ -477,6 +489,7 @@ def ado_split_work_item(
         zero_parent_remaining_work: If True and parent is a Task with remaining_work > 0, sets parent RemainingWork to 0 so hours aren't double-counted.
         update_parent_state: Optional new state for the parent (e.g., "Active").
         assigned_to: Optional default assignee applied to created subtasks unless overridden per subtask. Omit to leave unassigned.
+        description_format: Default format for subtask descriptions: "markdown" (default) or "html".
     """
     if not subtasks:
         raise ToolError("ERROR: subtasks must be a non-empty list.")
@@ -484,6 +497,7 @@ def ado_split_work_item(
     # Validate all subtask specs upfront BEFORE making any write API calls to Azure DevOps
     normalized_specs: List[Dict[str, Any]] = []
     try:
+        default_desc_fmt = normalize_field_format(description_format).lower()
         for idx, spec in enumerate(subtasks):
             if not isinstance(spec, dict):
                 raise ValueError(f"Subtask at index {idx} must be an object/dict.")
@@ -498,6 +512,11 @@ def ado_split_work_item(
                 else None
             )
             stack_rank = float(spec.get("stack_rank", float((idx + 1) * 1000)))
+            sub_desc_fmt = (
+                normalize_field_format(spec["description_format"]).lower()
+                if spec.get("description_format") is not None
+                else default_desc_fmt
+            )
             if spec.get("due_date") is not None:
                 normalize_date_input(spec["due_date"])
             if spec.get("target_date") is not None:
@@ -510,6 +529,7 @@ def ado_split_work_item(
                     "rem": rem,
                     "orig_est": orig_est,
                     "stack_rank": stack_rank,
+                    "description_format": sub_desc_fmt,
                 }
             )
     except Exception as exc:
@@ -532,6 +552,7 @@ def ado_split_work_item(
                 fields: Dict[str, Any] = {
                     "title": item_cfg["title"],
                     "description": spec.get("description"),
+                    "description_format": item_cfg["description_format"],
                     "priority": spec.get("priority", parent.get("priority")),
                     "due_date": spec.get("due_date"),
                     "target_date": spec.get("target_date"),
@@ -632,14 +653,15 @@ def ado_preview_rebalance(
     Args:
         weekly_caps: Map of exact project name -> weekly hour budget (e.g., {"MyProject": 15.0}).
         mutations: Optional list of mutation dicts. Supported actions:
-            - "create_epic" / "create_feature" / "create_user_story" / "create_task" / "create_item":
+            - "create_epic" / "create_feature" / "create_user_story" / "create_story" / "create_issue" / "create_task" / "create_item":
               {action, project, title, temp_id?, work_item_type?, remaining_work?, description?,
-               assigned_to?, priority?, due_date?, target_date?, tags?, stack_rank?, parent_ref?,
-               after_refs?, before_refs?}
+               description_format? ("markdown" default or "html"), assigned_to?, priority?,
+               due_date?, target_date?, tags?, stack_rank?, parent_ref?, after_refs?, before_refs?}
             - "update_task" / "update_item":
               {action, project, id, title?, state?, remaining_work?, completed_work?, stack_rank?,
-               description?, assigned_to?, priority?, due_date?, target_date?, tags?, parent_ref?,
-               clear_parent?, after_refs?, before_refs?}
+               description?, description_format? ("markdown" default or "html"), assigned_to?,
+               priority?, due_date?, target_date?, tags?, parent_ref?, clear_parent?,
+               after_refs?, before_refs?}
         global_weekly_limit: Optional cross-project maximum total hours per week. Omit to use sum(weekly_caps.values()).
         start_iteration: Optional iteration name/path to anchor packing (defaults to current Sun-Sat week).
         timezone: Optional IANA timezone name (e.g., "America/Los_Angeles") for computing today's date.

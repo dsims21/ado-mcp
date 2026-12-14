@@ -28,6 +28,7 @@ from ado_mcp.ado_client import (
     get_ado_config,
     get_iteration_nodes,
     next_sunday,
+    normalize_field_format,
     parse_ado_date,
     patch_work_item,
 )
@@ -516,6 +517,14 @@ def preview_rebalance(
             before_refs = list(mut.get("before_refs") or [])
             default_hours = 1.0 if wi_type == "Task" else 0.0
             resolved_assignee = resolve_assigned_to(mut.get("assigned_to"))
+            try:
+                desc_format = (
+                    normalize_field_format(mut["description_format"]).lower()
+                    if mut.get("description_format") is not None
+                    else "markdown"
+                )
+            except ValueError as exc:
+                return f"ERROR: Mutation #{idx + 1} ({action}) has invalid description_format: {exc}"
             item = {
                 "id": temp_id,
                 "is_new": True,
@@ -524,6 +533,7 @@ def preview_rebalance(
                 "title": title,
                 "state": mut.get("state") or "New",
                 "description": mut.get("description"),
+                "description_format": desc_format,
                 "assigned_to": resolved_assignee,
                 "iteration_path": mut.get("iteration_path"),
                 "remaining_work": float(mut.get("remaining_work", default_hours)),
@@ -552,6 +562,13 @@ def preview_rebalance(
             target = item_by_id[tid]
             prev_remaining = float(target.get("remaining_work") or 0.0)
 
+            upd_desc_format: Optional[str] = None
+            if mut.get("description_format") is not None:
+                try:
+                    upd_desc_format = normalize_field_format(mut["description_format"]).lower()
+                except ValueError as exc:
+                    return f"ERROR: Mutation #{idx + 1} ({action}) has invalid description_format: {exc}"
+
             for field_name in (
                 "title",
                 "state",
@@ -565,6 +582,8 @@ def preview_rebalance(
                 if field_name in mut and mut[field_name] is not None:
                     target[field_name] = mut[field_name]
                     explicit_updates[tid][field_name] = mut[field_name]
+                    if field_name == "description":
+                        explicit_updates[tid]["description_format"] = upd_desc_format or "markdown"
 
             if "remaining_work" in mut and mut["remaining_work"] is not None:
                 val = float(mut["remaining_work"])
@@ -736,6 +755,7 @@ def preview_rebalance(
                         "title": task["title"],
                         "state": task.get("state"),
                         "description": task.get("description"),
+                        "description_format": task.get("description_format", "markdown"),
                         "assigned_to": task.get("assigned_to"),
                         "iteration_name": target_iter_name,
                         "iteration_path": target_iter_path,
@@ -852,6 +872,7 @@ def preview_rebalance(
                     "title": non_task["title"],
                     "state": non_task.get("state"),
                     "description": non_task.get("description"),
+                    "description_format": non_task.get("description_format", "markdown"),
                     "assigned_to": non_task.get("assigned_to"),
                     "iteration_name": nt_iter_name,
                     "iteration_path": nt_iter_path,
@@ -905,6 +926,8 @@ def preview_rebalance(
                     notes.append(f"{old_short} -> {new_short}")
                 if "state" in ch:
                     notes.append(f"State={ch['state']}")
+                if "description" in ch:
+                    notes.append(f"Desc({ch.get('description_format', 'markdown')})")
                 if "assigned_to" in ch:
                     notes.append(f"Assigned={ch['assigned_to'] or '(unassigned)'}")
                 if "remaining_work" in ch:
@@ -1073,6 +1096,7 @@ def commit_update_set(
                 "iteration_path": op["iteration_path"],
                 "stack_rank": op["stack_rank"],
                 "description": op.get("description"),
+                "description_format": op.get("description_format"),
                 "assigned_to": op.get("assigned_to"),
                 "priority": op.get("priority"),
                 "due_date": op.get("due_date"),
@@ -1213,6 +1237,7 @@ def commit_update_set(
                     "title",
                     "state",
                     "description",
+                    "description_format",
                     "assigned_to",
                     "priority",
                     "due_date",

@@ -136,6 +136,29 @@ def parse_tags(raw_tags: Optional[str]) -> List[str]:
     return [t.strip() for t in raw_tags.split(";") if t.strip()]
 
 
+VALID_MULTILINE_FORMATS = {
+    "markdown": "Markdown",
+    "html": "Html",
+}
+
+
+def normalize_field_format(
+    value: Optional[str],
+    *,
+    default: str = "markdown",
+) -> str:
+    """Validates a rich-text field format and returns Azure DevOps's canonical value ('Markdown' or 'Html')."""
+    raw = default if value is None else str(value).strip()
+    if not raw:
+        raw = default
+    normalized = VALID_MULTILINE_FORMATS.get(raw.lower())
+    if normalized is None:
+        raise ValueError(
+            f"Invalid description_format '{value}'. Expected 'markdown' or 'html'."
+        )
+    return normalized
+
+
 def hydrate_work_item(
     raw: Dict[str, Any],
     project: str,
@@ -212,6 +235,9 @@ def hydrate_work_item(
     }
     if include_description:
         item["description"] = fields.get("System.Description") or ""
+        raw_formats = raw.get("multilineFieldsFormat") or {}
+        desc_fmt = str(raw_formats.get("System.Description") or "").strip().lower()
+        item["description_format"] = "markdown" if desc_fmt == "markdown" else "html"
         if fields.get("Microsoft.VSTS.Common.AcceptanceCriteria"):
             item["acceptance_criteria"] = fields.get("Microsoft.VSTS.Common.AcceptanceCriteria")
     return item
@@ -563,7 +589,6 @@ def build_field_patches(
     field_map = {
         "title": "/fields/System.Title",
         "state": "/fields/System.State",
-        "description": "/fields/System.Description",
         "iteration_path": "/fields/System.IterationPath",
         "area_path": "/fields/System.AreaPath",
         "stack_rank": "/fields/Microsoft.VSTS.Common.StackRank",
@@ -577,6 +602,27 @@ def build_field_patches(
     for key, path in field_map.items():
         if key in fields and fields[key] is not None:
             patch_doc.append({"op": "add", "path": path, "value": fields[key]})
+
+    # Validate description_format upfront whenever explicitly supplied
+    raw_desc_format = fields.get("description_format")
+    resolved_desc_format = (
+        normalize_field_format(raw_desc_format)
+        if raw_desc_format is not None
+        else normalize_field_format(None)
+    )
+
+    if "description" in fields and fields["description"] is not None:
+        patch_doc.append(
+            {"op": "add", "path": "/fields/System.Description", "value": fields["description"]}
+        )
+        if resolved_desc_format == "Markdown":
+            patch_doc.append(
+                {
+                    "op": "add",
+                    "path": "/multilineFieldsFormat/System.Description",
+                    "value": "Markdown",
+                }
+            )
 
     # In ADO Agile templates: Task/User Story use FinishDate, Feature/Epic use TargetDate, Issue uses DueDate.
     # Resolve `due_date` to the native scheduling date field for that type unless explicit finish_date/target_date is given.
