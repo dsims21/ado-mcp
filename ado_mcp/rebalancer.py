@@ -27,6 +27,8 @@ from ado_mcp.ado_client import (
     fetch_project_items,
     get_ado_config,
     get_iteration_nodes,
+    is_closed_state,
+    is_completed_work_state,
     next_sunday,
     normalize_field_format,
     parse_ado_date,
@@ -620,14 +622,23 @@ def preview_rebalance(
                 )
                 explicit_add_succs[tid].extend(mut["before_refs"])
 
-            # If transitioning a Task to a closed/done state, zero remaining_work and preserve
-            # completed_work (matching ado_complete_work_item) unless explicitly overridden.
-            if target.get("state") in CLOSED_STATES and target.get("type") == "Task":
+            # If transitioning a Task to a closed/done state, clear remaining_work (using JSON Patch
+            # "remove" so Agile EMPTY rules don't reject 0.0) and preserve completed_work (matching
+            # ado_complete_work_item) unless explicitly overridden.
+            if is_closed_state(target.get("state")) and target.get("type") == "Task":
                 if "remaining_work" not in mut and prev_remaining > 0:
                     target["remaining_work"] = 0.0
-                    explicit_updates[tid]["remaining_work"] = 0.0
+                    explicit_updates[tid]["clear_remaining_work"] = True
+                elif (
+                    "remaining_work" in mut
+                    and mut["remaining_work"] is not None
+                    and float(mut["remaining_work"]) == 0.0
+                ):
+                    target["remaining_work"] = 0.0
+                    explicit_updates[tid].pop("remaining_work", None)
+                    explicit_updates[tid]["clear_remaining_work"] = True
                 if (
-                    target.get("state") in COMPLETED_WORK_STATES
+                    is_completed_work_state(target.get("state"))
                     and "completed_work" not in mut
                     and float(target.get("completed_work") or 0.0) == 0.0
                 ):
@@ -676,7 +687,7 @@ def preview_rebalance(
             for it in item_by_id.values()
             if it["project"] == proj
             and it["type"] == "Task"
-            and it.get("state") not in CLOSED_STATES
+            and not is_closed_state(it.get("state"))
         ]
         ordered_tasks = topological_sort_tasks(proj_open_tasks)
 
@@ -930,7 +941,9 @@ def preview_rebalance(
                     notes.append(f"Desc({ch.get('description_format', 'markdown')})")
                 if "assigned_to" in ch:
                     notes.append(f"Assigned={ch['assigned_to'] or '(unassigned)'}")
-                if "remaining_work" in ch:
+                if ch.get("clear_remaining_work"):
+                    notes.append("Rem=cleared")
+                elif "remaining_work" in ch:
                     notes.append(f"Rem={ch['remaining_work']}h")
                 if "completed_work" in ch:
                     notes.append(f"Comp={ch['completed_work']}h")
@@ -1233,6 +1246,7 @@ def commit_update_set(
                     "iteration_path",
                     "stack_rank",
                     "remaining_work",
+                    "clear_remaining_work",
                     "completed_work",
                     "title",
                     "state",

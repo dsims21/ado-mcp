@@ -341,7 +341,7 @@ def ado_update_work_item(
         state: New state (e.g., "New", "Active", "Resolved", "Closed", "Done", "Removed").
         description: New description. Uses native Azure DevOps Markdown by default (note: saving a field as Markdown in ADO is irreversible).
         description_format: Format for description when updating it: "markdown" (default) or "html". Ignored if description is omitted.
-        remaining_work: Updated remaining hours.
+        remaining_work: Updated remaining hours (passing 0 when moving to Closed/Done/Removed clears the field to satisfy ADO process rules).
         completed_work: Updated completed hours.
         original_estimate: Updated original estimate hours.
         priority: Priority 1 (highest) to 4 (lowest).
@@ -411,7 +411,7 @@ def ado_complete_work_item(
 ) -> str:
     """
     Marks a work item as completed (auto-detecting 'Closed' vs 'Done' from the project's process template),
-    zeroes out RemainingWork on Tasks, optionally logs CompletedWork, and optionally adds a closing note.
+    clears RemainingWork on Tasks, optionally logs CompletedWork, and optionally adds a closing note.
 
     Args:
         project: Exact ADO project name.
@@ -432,7 +432,9 @@ def ado_complete_work_item(
                 fields["comment"] = comment
 
             if wi_type == "Task":
-                fields["remaining_work"] = 0.0
+                raw_fields = raw.get("fields") or {}
+                if raw_fields.get("Microsoft.VSTS.Scheduling.RemainingWork") is not None:
+                    fields["clear_remaining_work"] = True
                 if completed_work is not None:
                     fields["completed_work"] = float(completed_work)
                 elif current["completed_work"] == 0.0:
@@ -440,7 +442,9 @@ def ado_complete_work_item(
                     if inferred > 0:
                         fields["completed_work"] = inferred
 
-            updated = patch_work_item(client, project, work_item_id, fields=fields)
+            updated = patch_work_item(
+                client, project, work_item_id, fields=fields, work_item_type=wi_type
+            )
             hydrated = hydrate_work_item(updated, project)
         return json.dumps(
             {

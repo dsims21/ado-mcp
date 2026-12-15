@@ -1175,12 +1175,18 @@ def test_rebalance_close_task_preserves_completed_work_but_removed_does_not(tmp_
             today=date(2026, 12, 10),
         )
         assert "Comp=4.0h" in diff
+        assert "Rem=cleared" in diff
         plan_id = _extract_plan_id(diff)
         commit_out = commit_update_set(client, plan_id, plan_store=store)
         assert "All updates committed cleanly" in commit_out
 
-    assert {"op": "add", "path": "/fields/Microsoft.VSTS.Scheduling.RemainingWork", "value": 0.0} in patches_by_id[10]
+    assert {"op": "remove", "path": "/fields/Microsoft.VSTS.Scheduling.RemainingWork"} in patches_by_id[10]
+    assert not any(
+        op["op"] == "add" and op["path"] == "/fields/Microsoft.VSTS.Scheduling.RemainingWork"
+        for op in patches_by_id[10]
+    )
     assert {"op": "add", "path": "/fields/Microsoft.VSTS.Scheduling.CompletedWork", "value": 4.0} in patches_by_id[10]
+    assert {"op": "remove", "path": "/fields/Microsoft.VSTS.Scheduling.RemainingWork"} in patches_by_id[11]
     assert not any(op["path"] == "/fields/Microsoft.VSTS.Scheduling.CompletedWork" for op in patches_by_id[11])
 
 
@@ -1929,5 +1935,223 @@ def test_rebalance_markdown_descriptions_for_epics_stories_features_and_updates(
         assert not any(
             op["path"] == "/multilineFieldsFormat/System.Description" for op in patch_ops
         )
+
+
+def test_build_field_patches_clears_remaining_work_on_closed_states_and_never_removes_on_create() -> None:
+    """TF401320 regression: closing with remaining_work=0 or clear_remaining_work emits op=remove on patch, omits on create."""
+    rem_path = "/fields/Microsoft.VSTS.Scheduling.RemainingWork"
+    comp_path = "/fields/Microsoft.VSTS.Scheduling.CompletedWork"
+
+    # 1. Closed / Done / Removed (case-insensitive) + remaining_work=0 -> op=remove, preserves CompletedWork
+    for closed_state in ("Closed", "closed", "Done", "Removed"):
+        ops = build_field_patches(
+            {"state": closed_state, "remaining_work": 0.0, "completed_work": 0.25}
+        )
+        assert {"op": "add", "path": "/fields/System.State", "value": closed_state} in ops
+        assert {"op": "remove", "path": rem_path} in ops
+        assert not any(op["op"] == "add" and op["path"] == rem_path for op in ops)
+        assert {"op": "add", "path": comp_path, "value": 0.25} in ops
+
+    # 2. Explicit clear_remaining_work=True emits op=remove even with custom completed state names
+    custom_ops = build_field_patches({"state": "Completed", "clear_remaining_work": True})
+    assert {"op": "remove", "path": rem_path} in custom_ops
+
+    # 3. Create (POST) must omit RemainingWork instead of emitting op=remove
+    create_ops = build_field_patches(
+        {"title": "Pre-closed", "state": "Closed", "remaining_work": 0.0},
+        is_create=True,
+    )
+    assert not any(op["path"] == rem_path for op in create_ops)
+
+    # 4. Open state + remaining_work=0.0 still writes numeric 0.0
+    open_ops = build_field_patches({"state": "Active", "remaining_work": 0.0})
+    assert {"op": "add", "path": rem_path, "value": 0.0} in open_ops
+    assert not any(op["op"] == "remove" and op["path"] == rem_path for op in open_ops)
+
+    # 5. Closed state without remaining_work omits RemainingWork completely
+    omit_ops = build_field_patches({"state": "Closed"})
+    assert omit_ops == [{"op": "add", "path": "/fields/System.State", "value": "Closed"}]
+
+
+def test_complete_and_update_work_item_clear_remaining_work_for_agile_empty_rule(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TF401320 regression: ado_complete_work_item and ado_update_work_item clear RemainingWork via op=remove."""
+    rem_path = "/fields/Microsoft.VSTS.Scheduling.RemainingWork"
+    comp_path = "/fields/Microsoft.VSTS.Scheduling.CompletedWork"
+    captured_patches: List[tuple[int, List[Dict[str, Any]]]] = []
+
+    raw_items: Dict[int, Dict[str, Any]] = {
+        # Task #88: RemainingWork=0.25, OriginalEstimate=0.25
+        88: _make_raw_item(88, "Kitchen reset", wi_type="Task", state="New", remaining=0.25, estimate=0.25),
+        # Task #89: RemainingWork=0.33, OriginalEstimate=0.33
+        89: _make_raw_item(89, "Bathroom", wi_type="Task", state="New", remaining=0.33, estimate=0.33),
+        # Task #90: RemainingWork explicitly 0.0 in ADO (still violates Agile EMPTY rule unless removed)
+        90: _make_raw_item(90, "Zero rem task", wi_type="Task", state="Active", remaining=0.0, estimate=1.0),
+        # Task #91: RemainingWork already absent/null in ADO
+        91: {
+            "id": 91,
+            "fields": {
+                "System.WorkItemType": "Task",
+                "System.Title": "Already empty rem",
+                "System.State": "New",
+                "System.IterationPath": "Life\\Iteration 1",
+            },
+            "relations": [],
+        },
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "GET" and "/wit/workitemtypes/Task/states" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "value": [
+                        {"name": "New", "category": "Proposed"},
+                        {"name": "Active", "category": "InProgress"},
+                        {"name": "Closed", "category": "Completed"},
+                    ]
+                },
+            )
+        if request.method == "GET" and "/wit/workitems/" in url:
+            wid = int(url.split("/wit/workitems/")[1].split("?")[0])
+            return httpx.Response(200, json=raw_items[wid])
+        if request.method == "PATCH" and "/wit/workitems/" in url:
+            wid = int(url.split("/wit/workitems/")[1].split("?")[0])
+            body = json.loads(request.content.decode("utf-8"))
+            captured_patches.append((wid, body))
+            # Simulate Agile EMPTY rule: reject adding any value to RemainingWork when State=Closed
+            state_op = next((op for op in body if op["path"] == "/fields/System.State"), None)
+            if state_op and state_op.get("value") == "Closed":
+                for op in body:
+                    if op["path"] == rem_path and op["op"] != "remove":
+                        return httpx.Response(
+                            400,
+                            json={"message": "TF401320: Rule Error for field Remaining Work. Error code: InvalidNotEmpty"},
+                        )
+            resp_item = _make_raw_item(wid, raw_items[wid]["fields"]["System.Title"], state="Closed", remaining=0.0)
+            resp_item["fields"].pop("Microsoft.VSTS.Scheduling.RemainingWork", None)
+            comp_op = next((op for op in body if op["path"] == comp_path), None)
+            if comp_op:
+                resp_item["fields"]["Microsoft.VSTS.Scheduling.CompletedWork"] = comp_op["value"]
+            return httpx.Response(200, json=resp_item)
+        return httpx.Response(404, json={"message": f"Unhandled {request.method} {url}"})
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        "ado_mcp.server.httpx.Client",
+        lambda *args, **kwargs: orig_client(transport=httpx.MockTransport(handler)),
+    )
+
+    # 1. ado_complete_work_item on Task #88: removes RemainingWork, infers CompletedWork=0.25, adds comment
+    res88 = json.loads(ado_complete_work_item(project="Life", work_item_id=88, comment="Done!"))
+    assert res88["status"] == "completed"
+    assert res88["applied_state"] == "Closed"
+    assert res88["work_item"]["remaining_work"] == 0.0
+    assert res88["work_item"]["completed_work"] == 0.25
+    _, ops88 = captured_patches[-1]
+    assert {"op": "remove", "path": rem_path} in ops88
+    assert {"op": "add", "path": comp_path, "value": 0.25} in ops88
+    assert {"op": "add", "path": "/fields/System.History", "value": "Done!"} in ops88
+
+    # 2. ado_update_work_item on Task #89 with state="Closed", remaining_work=0, completed_work=0.33
+    res89 = json.loads(
+        ado_update_work_item(
+            project="Life",
+            work_item_id=89,
+            state="Closed",
+            remaining_work=0,
+            completed_work=0.33,
+        )
+    )
+    assert res89["status"] == "updated"
+    assert res89["work_item"]["completed_work"] == 0.33
+    _, ops89 = captured_patches[-1]
+    assert {"op": "remove", "path": rem_path} in ops89
+    assert {"op": "add", "path": comp_path, "value": 0.33} in ops89
+
+    # 3. ado_complete_work_item on Task #90 (explicit 0.0 stored in ADO) still removes RemainingWork
+    ado_complete_work_item(project="Life", work_item_id=90, completed_work=1.5)
+    _, ops90 = captured_patches[-1]
+    assert {"op": "remove", "path": rem_path} in ops90
+    assert {"op": "add", "path": comp_path, "value": 1.5} in ops90
+
+    # 4. ado_complete_work_item on Task #91 (RemainingWork already absent) omits RemainingWork cleanly
+    ado_complete_work_item(project="Life", work_item_id=91)
+    _, ops91 = captured_patches[-1]
+    assert not any(op["path"] == rem_path for op in ops91)
+
+    # 5. ado_update_work_item with open state and remaining_work=0 still writes 0.0
+    ado_update_work_item(project="Life", work_item_id=88, state="Active", remaining_work=0)
+    _, ops_open = captured_patches[-1]
+    assert {"op": "add", "path": rem_path, "value": 0.0} in ops_open
+
+
+def test_split_work_item_clears_parent_remaining_work_when_closing_parent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Splitting a Task with update_parent_state='Closed' clears parent RemainingWork via op=remove."""
+    rem_path = "/fields/Microsoft.VSTS.Scheduling.RemainingWork"
+    parent_patches: List[List[Dict[str, Any]]] = []
+    next_id = 950
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal next_id
+        url = str(request.url)
+        if request.method == "GET" and "/wit/workitems/50?" in url:
+            return httpx.Response(200, json=_make_raw_item(50, "Parent Task", wi_type="Task", remaining=4.0))
+        if request.method == "GET" and "/classificationnodes/Iterations" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "children": [
+                        {
+                            "name": "Iteration 2",
+                            "identifier": "id-2",
+                            "attributes": {
+                                "startDate": "2026-12-06T00:00:00Z",
+                                "finishDate": "2026-12-12T00:00:00Z",
+                            },
+                        }
+                    ]
+                },
+            )
+        if request.method == "POST" and "/teamsettings/iterations" in url:
+            return httpx.Response(200, json={})
+        if request.method == "POST" and "/wit/workitems/$Task" in url:
+            next_id += 1
+            return httpx.Response(200, json=_make_raw_item(next_id, "Child"))
+        if request.method == "PATCH" and "/wit/workitems/50" in url:
+            body = json.loads(request.content.decode("utf-8"))
+            parent_patches.append(body)
+            return httpx.Response(200, json=_make_raw_item(50, "Parent Task", state="Closed", remaining=0.0))
+        return httpx.Response(404, json={"message": f"Unhandled {request.method} {url}"})
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        "ado_mcp.server.httpx.Client",
+        lambda *args, **kwargs: orig_client(transport=httpx.MockTransport(handler)),
+    )
+
+    ado_split_work_item(
+        project="SampleProject",
+        parent_work_item_id=50,
+        subtasks=[{"title": "Part 1", "remaining_work": 2.0}],
+        update_parent_state="Closed",
+        zero_parent_remaining_work=True,
+    )
+    assert {"op": "remove", "path": rem_path} in parent_patches[-1]
+    assert not any(op["op"] == "add" and op["path"] == rem_path for op in parent_patches[-1])
+
+    ado_split_work_item(
+        project="SampleProject",
+        parent_work_item_id=50,
+        subtasks=[{"title": "Part 2", "remaining_work": 2.0}],
+        update_parent_state="Active",
+        zero_parent_remaining_work=True,
+    )
+    assert {"op": "add", "path": rem_path, "value": 0.0} in parent_patches[-1]
+
 
 

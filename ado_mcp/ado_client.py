@@ -18,7 +18,19 @@ API_VERSION = "7.1"
 COMMENTS_API_VERSION = "7.1-preview.4"
 
 CLOSED_STATES = frozenset({"Closed", "Removed", "Done"})
+CLOSED_STATES_LOWER = frozenset(s.lower() for s in CLOSED_STATES)
 COMPLETED_WORK_STATES = frozenset({"Closed", "Done"})
+COMPLETED_WORK_STATES_LOWER = frozenset(s.lower() for s in COMPLETED_WORK_STATES)
+
+
+def is_closed_state(state: Optional[str]) -> bool:
+    """Returns True if state is a canonical closed/terminal state (case-insensitive)."""
+    return bool(state and str(state).strip().lower() in CLOSED_STATES_LOWER)
+
+
+def is_completed_work_state(state: Optional[str]) -> bool:
+    """Returns True if state represents completed work (Closed/Done, case-insensitive)."""
+    return bool(state and str(state).strip().lower() in COMPLETED_WORK_STATES_LOWER)
 
 HIERARCHY_PARENT_REL = "System.LinkTypes.Hierarchy-Reverse"
 HIERARCHY_CHILD_REL = "System.LinkTypes.Hierarchy-Forward"
@@ -584,8 +596,20 @@ def ensure_iteration_exists(
 def build_field_patches(
     fields: Dict[str, Any],
     work_item_type: Optional[str] = None,
+    *,
+    is_create: bool = False,
 ) -> List[Dict[str, Any]]:
     """Converts normalized high-level field names to Azure DevOps JSON Patch operations."""
+    clear_remaining = bool(fields.get("clear_remaining_work"))
+    raw_remaining = fields.get("remaining_work")
+    if (
+        not clear_remaining
+        and raw_remaining is not None
+        and float(raw_remaining) == 0.0
+        and is_closed_state(fields.get("state"))
+    ):
+        clear_remaining = True
+
     field_map = {
         "title": "/fields/System.Title",
         "state": "/fields/System.State",
@@ -600,6 +624,10 @@ def build_field_patches(
     }
     patch_doc: List[Dict[str, Any]] = []
     for key, path in field_map.items():
+        if key == "remaining_work" and clear_remaining:
+            if not is_create:
+                patch_doc.append({"op": "remove", "path": path})
+            continue
         if key in fields and fields[key] is not None:
             patch_doc.append({"op": "add", "path": path, "value": fields[key]})
 
@@ -683,7 +711,7 @@ def create_work_item(
         iter_name = iteration_path.split("\\", 1)[1]
         ensure_iteration_exists(client, project, iter_name, warnings=warnings)
 
-    patch_doc = build_field_patches(fields, work_item_type=work_item_type)
+    patch_doc = build_field_patches(fields, work_item_type=work_item_type, is_create=True)
     if parent_id:
         patch_doc.append(
             {
