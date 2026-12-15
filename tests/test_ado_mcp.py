@@ -20,6 +20,7 @@ from ado_mcp.ado_client import (
     ADOError,
     DEPENDENCY_PRED_REL,
     DEPENDENCY_SUCC_REL,
+    HIERARCHY_CHILD_REL,
     HIERARCHY_PARENT_REL,
     build_field_patches,
     create_work_item,
@@ -31,6 +32,7 @@ from ado_mcp.ado_client import (
     list_projects,
     normalize_field_format,
     patch_work_item,
+    shape_work_item,
     subscribe_team_to_iteration,
 )
 from ado_mcp.auth import parse_auth_tokens
@@ -44,10 +46,18 @@ from ado_mcp.context import (
 )
 from ado_mcp.rebalancer import PlanStore, commit_update_set, preview_rebalance
 from ado_mcp.server import (
+    ado_add_comment,
+    ado_batch_complete_work_items,
+    ado_batch_create_work_items,
     ado_complete_work_item,
     ado_create_work_item,
     ado_get_board_state,
+    ado_get_closed_items,
+    ado_get_today_items,
+    ado_get_week_hours_summary,
     ado_get_work_item,
+    ado_list_projects,
+    ado_search_work_items,
     ado_split_work_item,
     ado_update_work_item,
     create_http_app,
@@ -581,7 +591,7 @@ def test_http_streamable_auth_and_host_security() -> None:
         )
         assert r_host.status_code == 421
 
-        # 6. Valid Bearer token + allowed Host -> lists all 10 tools over MCP Streamable HTTP!
+        # 6. Valid Bearer token + allowed Host -> lists all 16 tools over MCP Streamable HTTP!
         r_ok = client.post(
             "/mcp",
             json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
@@ -595,10 +605,16 @@ def test_http_streamable_auth_and_host_security() -> None:
         for expected_tool in (
             "ado_list_projects",
             "ado_get_board_state",
+            "ado_get_today_items",
+            "ado_get_week_hours_summary",
+            "ado_search_work_items",
+            "ado_get_closed_items",
             "ado_get_work_item",
             "ado_create_work_item",
             "ado_update_work_item",
             "ado_complete_work_item",
+            "ado_batch_create_work_items",
+            "ado_batch_complete_work_items",
             "ado_split_work_item",
             "ado_add_comment",
             "ado_preview_rebalance",
@@ -1560,7 +1576,7 @@ def test_markdown_description_create_across_work_item_types(
             )
         )
         assert res["status"] == "created"
-        assert res["work_item"]["description"] == md_body
+        assert "description" not in res["work_item"]  # slim write reply by default
         assert res["work_item"]["description_format"] == "markdown"
 
         _, ops = captured[-1]
@@ -1570,6 +1586,19 @@ def test_markdown_description_create_across_work_item_types(
             "path": "/multilineFieldsFormat/System.Description",
             "value": "Markdown",
         } in ops
+
+    # Opting into return_full_item=True returns the full description
+    res_full = json.loads(
+        ado_create_work_item(
+            project="SampleProject",
+            title="Full Task",
+            work_item_type="Task",
+            description=md_body,
+            return_full_item=True,
+        )
+    )
+    assert res_full["work_item"]["description"] == md_body
+    assert res_full["work_item"]["description_format"] == "markdown"
 
 
 def test_description_format_html_override_and_omitted_description() -> None:
@@ -2152,6 +2181,1053 @@ def test_split_work_item_clears_parent_remaining_work_when_closing_parent(
         zero_parent_remaining_work=True,
     )
     assert {"op": "add", "path": rem_path, "value": 0.0} in parent_patches[-1]
+
+
+# ---------------------------------------------------------------------------
+# v0.5.0 Wishlist Tests: Compact JSON, Filters, Field Projection, Unified Due Date,
+# Slim Write Replies, and 6 Lightweight Workflow Tools
+# ---------------------------------------------------------------------------
+
+
+def _make_rich_raw_item(
+    wid: int,
+    title: str,
+    *,
+    wi_type: str = "Task",
+    state: str = "New",
+    iteration: str = "Life\\Iteration 2",
+    area_path: str = "Life",
+    remaining: float | None = 1.0,
+    estimate: float | None = 1.0,
+    completed: float | None = None,
+    stack_rank: float = 1000.0,
+    priority: int = 2,
+    due_date: str | None = None,
+    finish_date: str | None = None,
+    target_date: str | None = None,
+    tags: str | None = None,
+    description: str | None = None,
+    desc_format: str | None = None,
+    changed_date: str | None = None,
+    closed_date: str | None = None,
+    comment_count: int | None = None,
+    relations: List[Dict[str, Any]] | None = None,
+) -> Dict[str, Any]:
+    fields: Dict[str, Any] = {
+        "System.WorkItemType": wi_type,
+        "System.Title": title,
+        "System.State": state,
+        "System.IterationPath": iteration,
+        "System.AreaPath": area_path,
+        "Microsoft.VSTS.Common.StackRank": stack_rank,
+        "Microsoft.VSTS.Common.Priority": priority,
+    }
+    if remaining is not None:
+        fields["Microsoft.VSTS.Scheduling.RemainingWork"] = remaining
+    if estimate is not None:
+        fields["Microsoft.VSTS.Scheduling.OriginalEstimate"] = estimate
+    if completed is not None:
+        fields["Microsoft.VSTS.Scheduling.CompletedWork"] = completed
+    if due_date is not None:
+        fields["Microsoft.VSTS.Scheduling.DueDate"] = due_date
+    if finish_date is not None:
+        fields["Microsoft.VSTS.Scheduling.FinishDate"] = finish_date
+    if target_date is not None:
+        fields["Microsoft.VSTS.Scheduling.TargetDate"] = target_date
+    if tags is not None:
+        fields["System.Tags"] = tags
+    if description is not None:
+        fields["System.Description"] = description
+    if changed_date is not None:
+        fields["System.ChangedDate"] = changed_date
+    if closed_date is not None:
+        fields["Microsoft.VSTS.Common.ClosedDate"] = closed_date
+    if comment_count is not None:
+        fields["System.CommentCount"] = comment_count
+    raw: Dict[str, Any] = {"id": wid, "fields": fields, "relations": relations or []}
+    if desc_format:
+        raw["multilineFieldsFormat"] = {"System.Description": desc_format}
+    return raw
+
+
+def test_compact_json_null_dropping_field_projection_and_optional_deadlines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Compact JSON, null pruning, field selection, auto-description, and optional deadlines/iterations."""
+    iter_calls = 0
+    items = [
+        _make_rich_raw_item(
+            1,
+            "Open Task",
+            wi_type="Task",
+            state="Active",
+            finish_date="2026-12-18T00:00:00Z",
+            tags="workout; health",
+            description="## Push day\n- Bench 4x8",
+            desc_format="markdown",
+        ),
+        _make_rich_raw_item(
+            2,
+            "Parent Feature",
+            wi_type="Feature",
+            state="New",
+            remaining=0.0,
+            estimate=0.0,
+            target_date="2026-12-30T00:00:00Z",
+        ),
+    ]
+    nodes = {
+        "children": [
+            {
+                "name": "Iteration 2",
+                "identifier": "id-2",
+                "attributes": {
+                    "startDate": "2026-12-13T00:00:00Z",
+                    "finishDate": "2026-12-19T00:00:00Z",
+                },
+            }
+        ]
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal iter_calls
+        url = str(request.url)
+        if request.method == "GET" and "/_apis/projects?" in url:
+            return httpx.Response(200, json={"value": [{"id": "p1", "name": "Life", "state": "wellFormed"}]})
+        if request.method == "POST" and "/wit/wiql" in url:
+            return httpx.Response(200, json={"workItems": [{"id": i["id"]} for i in items]})
+        if request.method == "GET" and "/wit/workitems?" in url:
+            return httpx.Response(200, json={"value": items})
+        if request.method == "GET" and "/classificationnodes/Iterations" in url:
+            iter_calls += 1
+            return httpx.Response(200, json=nodes)
+        return httpx.Response(404)
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        "ado_mcp.server.httpx.Client",
+        lambda *a, **kw: orig_client(transport=httpx.MockTransport(handler)),
+    )
+
+    # 1. Compact JSON (no indentation newlines) and default include_deadlines=False + drop_nulls=True
+    raw_list = ado_list_projects()
+    assert "\n" not in raw_list
+
+    raw_board = ado_get_board_state(["Life"], timezone="UTC")
+    assert "\n" not in raw_board
+    assert '": ' not in raw_board
+    board = json.loads(raw_board)
+    assert "upcoming_deadlines" not in board
+    w1, w2 = board["projects"]["Life"]["work_items"]
+    assert "project" not in w1
+    assert "area_path" not in w1  # omitted because area_path == project
+    assert "assigned_to" not in w1  # null dropped
+    assert "children_ids" not in w1  # empty list dropped
+    assert "finish_date" not in w1
+    assert "deadline" not in w1
+    assert w1["due_date"] == "2026-12-18"
+    assert "remaining_work" not in w2  # zero work hours dropped on non-Task Feature
+    assert w2["due_date"] == "2026-12-30"
+
+    # 2. include_deadlines=True includes sorted upcoming_deadlines using unified due_date
+    board_dl = json.loads(ado_get_board_state(["Life"], include_deadlines=True, timezone="UTC"))
+    assert len(board_dl["upcoming_deadlines"]) == 2
+    assert board_dl["upcoming_deadlines"][0]["id"] == 1
+    assert board_dl["upcoming_deadlines"][0]["due_date"] == "2026-12-18"
+
+    # 3. include_iterations=False skips classificationnodes call and omits iteration metadata
+    iter_calls_before = iter_calls
+    board_no_iter = json.loads(ado_get_board_state(["Life"], include_iterations=False))
+    assert iter_calls == iter_calls_before
+    assert "available_iterations" not in board_no_iter["projects"]["Life"]
+    assert "current_iteration" not in board_no_iter["projects"]["Life"]
+
+    # 4. Caller-selected fields (auto-enables description when requested) + drop_nulls=False
+    board_proj = json.loads(
+        ado_get_board_state(
+            ["Life"],
+            fields=["id", "title", "due_date", "description"],
+            include_iterations=False,
+        )
+    )
+    p1, p2 = board_proj["projects"]["Life"]["work_items"]
+    assert set(p1.keys()) == {"id", "title", "due_date", "description"}
+    assert "Bench 4x8" in p1["description"]
+    assert set(p2.keys()) == {"id", "title", "due_date"}  # empty description dropped
+
+    board_keep_nulls = json.loads(
+        ado_get_board_state(["Life"], fields=["id", "assigned_to"], drop_nulls=False, include_iterations=False)
+    )
+    assert board_keep_nulls["projects"]["Life"]["work_items"][0] == {"id": 1, "assigned_to": None}
+
+    # 5. Unknown field raises ToolError
+    with pytest.raises(ToolError, match="Unknown work item field"):
+        ado_get_board_state(["Life"], fields=["id", "not_a_real_field"])
+
+
+def test_board_state_filters_and_wiql_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Board filters: states, types, tags (any/all), iteration (@current/@previous/leaf), dates, and TF51005 fallback."""
+    monkeypatch.setattr("ado_mcp.server.resolve_today", lambda tz=None: date(2026, 12, 15))
+    monkeypatch.setattr("ado_mcp.ado_client.resolve_today", lambda tz=None: date(2026, 12, 15))
+
+    seen_wiql: List[tuple[str, str]] = []
+    simulate_tf51005 = False
+
+    items = [
+        _make_rich_raw_item(
+            1,
+            "Mom's Workout",
+            state="Active",
+            iteration="Life\\Iteration 2",
+            finish_date="2026-12-15T00:00:00Z",
+            tags="workout; urgent",
+            changed_date="2026-12-15T17:00:00Z",
+        ),
+        _make_rich_raw_item(
+            2,
+            "Clean Kitchen",
+            state="New",
+            iteration="Life\\Iteration 2",
+            finish_date="2026-12-16T00:00:00Z",
+            tags="cleaning",
+            changed_date="2026-12-14T12:00:00Z",
+        ),
+        _make_rich_raw_item(
+            3,
+            "Old Closed Task",
+            state="Closed",
+            iteration="Life\\Iteration 1",
+            remaining=0.0,
+            completed=1.0,
+            tags="workout",
+            changed_date="2026-12-15T03:00:00Z",  # Dec 14 7pm PT
+            closed_date="2026-12-15T03:00:00Z",
+        ),
+        _make_rich_raw_item(
+            4,
+            "Today Closed Task",
+            state="Closed",
+            iteration="Life\\Iteration 2",
+            remaining=0.0,
+            completed=0.5,
+            tags="cleaning",
+            changed_date="2026-12-15T18:00:00Z",  # Dec 15 10am PT
+            closed_date="2026-12-15T18:00:00Z",
+        ),
+    ]
+    nodes = {
+        "children": [
+            {
+                "name": "Iteration 1",
+                "identifier": "id-1",
+                "attributes": {"startDate": "2026-12-06T00:00:00Z", "finishDate": "2026-12-12T00:00:00Z"},
+            },
+            {
+                "name": "Iteration 2",
+                "identifier": "id-2",
+                "attributes": {"startDate": "2026-12-13T00:00:00Z", "finishDate": "2026-12-19T00:00:00Z"},
+            },
+        ]
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "POST" and "/wit/wiql" in url:
+            q = json.loads(request.content.decode("utf-8"))["query"]
+            seen_wiql.append((url, q))
+            if simulate_tf51005 and "FinishDate" in q:
+                return httpx.Response(400, json={"message": "TF51005: Field Microsoft.VSTS.Scheduling.FinishDate does not exist"})
+            return httpx.Response(200, json={"workItems": [{"id": i["id"]} for i in items]})
+        if request.method == "GET" and "/wit/workitems?" in url:
+            return httpx.Response(200, json={"value": items})
+        if request.method == "GET" and "/classificationnodes/Iterations" in url:
+            return httpx.Response(200, json=nodes)
+        return httpx.Response(404)
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        "ado_mcp.server.httpx.Client",
+        lambda *a, **kw: orig_client(transport=httpx.MockTransport(handler)),
+    )
+
+    # 1. closed_since="today" in America/Los_Angeles excludes Dec 15 03:00Z (Dec 14 7pm PT) and auto-includes done!
+    res_closed_today = json.loads(
+        ado_get_board_state(
+            ["Life"],
+            closed_since="today",
+            include_iterations=False,
+            timezone="America/Los_Angeles",
+        )
+    )
+    assert [i["id"] for i in res_closed_today["projects"]["Life"]["work_items"]] == [4]
+    assert "timePrecision=true" in seen_wiql[-1][0]
+
+    # 2. tags with tag_match="all" vs "any" + single-quote WIQL escaping
+    res_all = json.loads(
+        ado_get_board_state(["Life"], tags=["workout", "urgent"], tag_match="all", include_iterations=False)
+    )
+    assert [i["id"] for i in res_all["projects"]["Life"]["work_items"]] == [1]
+
+    res_any = json.loads(
+        ado_get_board_state(["Life"], tags=["workout", "cleaning"], tag_match="any", include_iterations=False)
+    )
+    assert [i["id"] for i in res_any["projects"]["Life"]["work_items"]] == [1, 2]
+
+    # 3. iteration="@previous" with include_done=True
+    res_prev = json.loads(
+        ado_get_board_state(["Life"], iteration="@previous", include_done=True, include_iterations=False)
+    )
+    assert [i["id"] for i in res_prev["projects"]["Life"]["work_items"]] == [3]
+
+    # 4. TF51005 fallback on due_on="today" transparently retries WIQL without due clause and filters in Python
+    simulate_tf51005 = True
+    wiql_count_before = len(seen_wiql)
+    res_due_today = json.loads(
+        ado_get_board_state(["Life"], due_on="today", include_iterations=False, timezone="America/Los_Angeles")
+    )
+    assert len(seen_wiql) == wiql_count_before + 2  # first failed with TF51005, second succeeded
+    assert [i["id"] for i in res_due_today["projects"]["Life"]["work_items"]] == [1]
+
+
+def test_unified_due_date_across_types_and_clearing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """due_date is populated uniformly across Task/Story/Feature/Epic/Issue and clearing removes the populated field."""
+    # 1. Hydration across all work item types
+    raw_task = _make_rich_raw_item(1, "Tyson task", wi_type="Task", finish_date="2026-12-20T00:00:00Z")
+    raw_feat = _make_rich_raw_item(2, "Tyson feat", wi_type="Feature", target_date="2026-12-25T00:00:00Z")
+    raw_issue = _make_rich_raw_item(3, "Tyson issue", wi_type="Issue", due_date="2026-12-22T00:00:00Z")
+    raw_both = _make_rich_raw_item(
+        4, "Dual date task", wi_type="Task", finish_date="2026-12-20T00:00:00Z", target_date="2026-12-30T00:00:00Z"
+    )
+
+    h_task = hydrate_work_item(raw_task, "Life")
+    h_feat = hydrate_work_item(raw_feat, "Life")
+    h_issue = hydrate_work_item(raw_issue, "Life")
+    h_both = hydrate_work_item(raw_both, "Life")
+
+    assert h_task["due_date"] == "2026-12-20"
+    assert "finish_date" not in h_task and "deadline" not in h_task
+    assert h_feat["due_date"] == "2026-12-25"
+    assert h_feat["target_date"] is None  # not duplicated when identical to due_date
+    assert h_issue["due_date"] == "2026-12-22"
+    assert h_both["due_date"] == "2026-12-20"
+    assert h_both["target_date"] == "2026-12-30"  # kept when distinct
+
+    # 2. Creating a Task with due_date returns due_date in the slim write reply, and clearing due_date="" removes actual field
+    captured_patches: List[List[Dict[str, Any]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        body = json.loads(request.content.decode("utf-8")) if request.content else None
+        if request.method == "POST" and "/wit/workitems/$Task" in url:
+            captured_patches.append(body)
+            fin = next((op["value"] for op in body if op["path"] == "/fields/Microsoft.VSTS.Scheduling.FinishDate"), None)
+            return httpx.Response(200, json=_make_rich_raw_item(55, "Tyson Task", wi_type="Task", finish_date=fin))
+        if request.method == "GET" and "/wit/workitems/55" in url:
+            # Simulate a Task that has DueDate populated in ADO from another client
+            return httpx.Response(200, json=_make_rich_raw_item(55, "Tyson Task", wi_type="Task", due_date="2026-12-20T00:00:00Z"))
+        if request.method == "PATCH" and "/wit/workitems/55" in url:
+            captured_patches.append(body)
+            return httpx.Response(200, json=_make_rich_raw_item(55, "Tyson Task", wi_type="Task"))
+        return httpx.Response(404)
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        "ado_mcp.server.httpx.Client",
+        lambda *a, **kw: orig_client(transport=httpx.MockTransport(handler)),
+    )
+
+    created = json.loads(ado_create_work_item(project="Life", title="Tyson Task", due_date="2026-12-20"))
+    assert created["work_item"]["due_date"] == "2026-12-20"
+    assert "finish_date" not in created["work_item"]
+    assert "deadline" not in created["work_item"]
+
+    cleared = json.loads(ado_update_work_item(project="Life", work_item_id=55, due_date=""))
+    assert "due_date" not in cleared["work_item"]
+    assert {"op": "remove", "path": "/fields/Microsoft.VSTS.Scheduling.DueDate"} in captured_patches[-1]
+
+
+def test_get_today_items_morning_brief_with_timezone_and_overdue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Morning brief returns today + overdue open items with descriptions, respects tags & include_overdue."""
+    monkeypatch.setattr("ado_mcp.server.resolve_today", lambda tz=None: date(2026, 12, 15))
+    monkeypatch.setattr("ado_mcp.ado_client.resolve_today", lambda tz=None: date(2026, 12, 15))
+
+    items = [
+        _make_rich_raw_item(
+            10,
+            "Pay electric bill",
+            state="Active",
+            finish_date="2026-12-13T00:00:00Z",
+            tags="errands",
+            description="Log into portal and pay.",
+            desc_format="markdown",
+        ),
+        _make_rich_raw_item(
+            11,
+            "Morning workout",
+            state="New",
+            finish_date="2026-12-15T00:00:00Z",
+            tags="workout",
+            description="- Squats 4x6\n- RDL 3x8",
+            desc_format="markdown",
+        ),
+        _make_rich_raw_item(
+            12,
+            "Kitchen wipe down",
+            state="New",
+            finish_date="2026-12-15T00:00:00Z",
+            tags="cleaning",
+            description="- Counters\n- Sink",
+            desc_format="markdown",
+        ),
+        _make_rich_raw_item(
+            13,
+            "Tomorrow task",
+            state="New",
+            finish_date="2026-12-16T00:00:00Z",
+            tags="workout",
+            description="Not today",
+        ),
+        _make_rich_raw_item(
+            14,
+            "Already done yesterday",
+            state="Closed",
+            finish_date="2026-12-14T00:00:00Z",
+            tags="cleaning",
+        ),
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "POST" and "/wit/wiql" in url:
+            return httpx.Response(200, json={"workItems": [{"id": i["id"]} for i in items]})
+        if request.method == "GET" and "/wit/workitems?" in url:
+            return httpx.Response(200, json={"value": items})
+        return httpx.Response(404)
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        "ado_mcp.server.httpx.Client",
+        lambda *a, **kw: orig_client(transport=httpx.MockTransport(handler)),
+    )
+
+    # 1. Default morning brief: overdue open (#10) sorted first + today (#11, #12), with descriptions!
+    brief = json.loads(ado_get_today_items(["Life"], timezone="America/Los_Angeles"))
+    assert brief["target_date"] == "2026-12-15"
+    assert brief["timezone"] == "America/Los_Angeles"
+    assert brief["count"] == 3
+    assert [i["id"] for i in brief["items"]] == [10, 11, 12]
+    assert brief["items"][0]["days_overdue"] == 2
+    assert "Squats 4x6" in brief["items"][1]["description"]
+
+    # 2. Strictly due today + tag filter ["workout", "cleaning"]
+    strict = json.loads(
+        ado_get_today_items(
+            ["Life"],
+            tags=["workout", "cleaning"],
+            include_overdue=False,
+            timezone="America/Los_Angeles",
+        )
+    )
+    assert [i["id"] for i in strict["items"]] == [11, 12]
+
+    # 3. Tomorrow preview
+    tmrw = json.loads(ado_get_today_items(["Life"], date="tomorrow", include_overdue=False))
+    assert [i["id"] for i in tmrw["items"]] == [13]
+
+
+def test_get_week_hours_summary_single_and_multi_project(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Week hours summary fetches minimal fields (no $expand), returns zero items, and computes cap headroom."""
+    monkeypatch.setattr("ado_mcp.server.resolve_today", lambda tz=None: date(2026, 12, 15))
+    get_urls: List[str] = []
+
+    nodes_by_proj = {
+        "Life": {
+            "children": [
+                {
+                    "name": "Iteration 1",
+                    "identifier": "l1",
+                    "attributes": {"startDate": "2026-12-06T00:00:00Z", "finishDate": "2026-12-12T00:00:00Z"},
+                },
+                {
+                    "name": "Iteration 2",
+                    "identifier": "l2",
+                    "attributes": {"startDate": "2026-12-13T00:00:00Z", "finishDate": "2026-12-19T00:00:00Z"},
+                },
+                {
+                    "name": "Iteration 3",
+                    "identifier": "l3",
+                    "attributes": {"startDate": "2026-12-20T00:00:00Z", "finishDate": "2026-12-26T00:00:00Z"},
+                },
+            ]
+        },
+        "Side": {
+            "children": [
+                {
+                    "name": "Sprint A",
+                    "identifier": "s1",
+                    "attributes": {"startDate": "2026-12-13T00:00:00Z", "finishDate": "2026-12-19T00:00:00Z"},
+                }
+            ]
+        },
+    }
+    items_by_proj = {
+        "Life": [
+            _make_rich_raw_item(1, "T1", iteration="Life\\Iteration 2", remaining=12.5),
+            _make_rich_raw_item(2, "T2", iteration="Life\\Iteration 2", remaining=5.0),
+            _make_rich_raw_item(3, "T3", iteration="Life\\Iteration 3", remaining=22.0),
+            _make_rich_raw_item(4, "Backlog Task", iteration="Life", remaining=3.0),
+            _make_rich_raw_item(5, "Closed Task", state="Closed", iteration="Life\\Iteration 2", remaining=9.0),
+            _make_rich_raw_item(6, "Feature", wi_type="Feature", iteration="Life\\Iteration 2", remaining=0.0),
+        ],
+        "Side": [
+            _make_rich_raw_item(20, "Side Task", iteration="Side\\Sprint A", remaining=6.0),
+        ],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        proj = "Side" if "/Side/" in url else "Life"
+        if request.method == "POST" and "/wit/wiql" in url:
+            return httpx.Response(200, json={"workItems": [{"id": i["id"]} for i in items_by_proj[proj]]})
+        if request.method == "GET" and "/wit/workitems?" in url:
+            get_urls.append(url)
+            return httpx.Response(200, json={"value": items_by_proj[proj]})
+        if request.method == "GET" and "/classificationnodes/Iterations" in url:
+            return httpx.Response(200, json=nodes_by_proj[proj])
+        return httpx.Response(404)
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        "ado_mcp.server.httpx.Client",
+        lambda *a, **kw: orig_client(transport=httpx.MockTransport(handler)),
+    )
+
+    # 1. Single project with weekly_cap=20.0
+    raw_single = ado_get_week_hours_summary(["Life"], weekly_cap=20.0, timezone="America/Los_Angeles")
+    assert "work_items" not in raw_single
+    assert all("$expand" not in u and "fields=" in u for u in get_urls)
+    single = json.loads(raw_single)
+    life = single["projects"]["Life"]
+    assert life["current_iteration"] == "Life\\Iteration 2"
+    assert life["backlog_hours"] == 3.0
+    assert life["backlog_tasks"] == 1
+    # Past Iteration 1 had 0 open tasks -> omitted by default
+    assert [w["iteration"] for w in life["weeks"]] == ["Life\\Iteration 2", "Life\\Iteration 3"]
+    w2, w3 = life["weeks"]
+    assert w2["remaining_hours"] == 17.5 and w2["headroom"] == 2.5 and w2["over_cap"] is False
+    assert w3["remaining_hours"] == 22.0 and w3["headroom"] == -2.0 and w3["over_cap"] is True
+
+    # 2. Multi-project combined_weeks with weekly_cap=20.0 (17.5 + 6.0 = 23.5 -> over_cap!)
+    multi = json.loads(
+        ado_get_week_hours_summary(
+            ["Life", "Side"],
+            weekly_cap=20.0,
+            project_caps={"Life": 15.0, "Side": 5.0},
+            timezone="America/Los_Angeles",
+        )
+    )
+    assert "combined_weeks" in multi
+    curr_combined = multi["combined_weeks"][0]
+    assert curr_combined["start_date"] == "2026-12-13"
+    assert curr_combined["remaining_hours"] == 23.5
+    assert curr_combined["headroom"] == -3.5
+    assert curr_combined["over_cap"] is True
+
+
+def test_search_work_items_query_tags_and_parent_fast_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Search finds parents by title/type and uses direct parent relations fast path without WIQL when parent_id is given."""
+    wiql_calls = 0
+    parent_raw = _make_rich_raw_item(
+        500,
+        "Relationships and Friends",
+        wi_type="Feature",
+        state="Active",
+        remaining=0.0,
+        relations=[
+            {"rel": HIERARCHY_CHILD_REL, "url": "https://dev.azure.com/testorg/Life/_apis/wit/workItems/501"},
+            {"rel": HIERARCHY_CHILD_REL, "url": "https://dev.azure.com/testorg/Life/_apis/wit/workItems/502"},
+            {"rel": HIERARCHY_CHILD_REL, "url": "https://dev.azure.com/testorg/Life/_apis/wit/workItems/503"},
+        ],
+    )
+    child_items = {
+        501: _make_rich_raw_item(501, "Call Mom", tags="family", state="New"),
+        502: _make_rich_raw_item(502, "Dinner with Alex", tags="friends", state="Active"),
+        503: _make_rich_raw_item(503, "Old Birthday Card", tags="friends", state="Closed"),
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal wiql_calls
+        url = str(request.url)
+        if request.method == "POST" and "/wit/wiql" in url:
+            wiql_calls += 1
+            return httpx.Response(200, json={"workItems": [{"id": 500}, {"id": 501}, {"id": 502}]})
+        if request.method == "GET" and "/wit/workitems/500?" in url:
+            return httpx.Response(200, json=parent_raw)
+        if request.method == "GET" and "/wit/workitems?" in url:
+            ids_str = url.split("ids=")[1].split("&")[0]
+            wanted = [int(x) for x in ids_str.split(",")]
+            pool = {500: parent_raw, **child_items}
+            return httpx.Response(200, json={"value": [pool[i] for i in wanted if i in pool]})
+        return httpx.Response(404)
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        "ado_mcp.server.httpx.Client",
+        lambda *a, **kw: orig_client(transport=httpx.MockTransport(handler)),
+    )
+
+    # 1. Fast path by parent_id: ZERO WIQL queries!
+    res_children = json.loads(ado_search_work_items(["Life"], parent_id=500, tags=["friends"]))
+    assert wiql_calls == 0
+    assert res_children["total_matches"] == 1  # #503 excluded because include_done=False
+    assert res_children["items"][0]["id"] == 502
+
+    # 2. Fast path with include_done=True and limit=1 reports truncation
+    res_trunc = json.loads(ado_search_work_items(["Life"], parent_id=500, include_done=True, limit=1))
+    assert wiql_calls == 0
+    assert res_trunc["total_matches"] == 3
+    assert res_trunc["returned"] == 1
+    assert res_trunc["truncated"] is True
+
+    # 3. Title + work_item_types search finds parent cleanly
+    res_parent = json.loads(
+        ado_search_work_items(["Life"], query="Relationships", work_item_types=["Epic", "Feature"])
+    )
+    assert wiql_calls == 1
+    assert [i["id"] for i in res_parent["items"]] == [500]
+
+
+def test_get_closed_items_with_comments_skip_zero_and_tenant_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Closed items fetches comments in one call, skips CommentCount==0, preserves ContextVar in threads, and handles errors."""
+    monkeypatch.setattr("ado_mcp.server.resolve_today", lambda tz=None: date(2026, 12, 15))
+    monkeypatch.setattr("ado_mcp.ado_client.resolve_today", lambda tz=None: date(2026, 12, 15))
+
+    comment_requests: List[tuple[int, str, str]] = []
+
+    items = [
+        _make_rich_raw_item(
+            301,
+            "Bench Press",
+            state="Closed",
+            iteration="Life\\Iteration 1",
+            remaining=0.0,
+            completed=1.0,
+            tags="workout",
+            closed_date="2026-12-12T18:00:00Z",
+            comment_count=1,
+        ),
+        _make_rich_raw_item(
+            302,
+            "Vacuum Living Room",
+            state="Closed",
+            iteration="Life\\Iteration 1",
+            remaining=0.0,
+            completed=0.5,
+            tags="cleaning",
+            closed_date="2026-12-14T19:00:00Z",
+            comment_count=0,  # MUST skip /comments HTTP call!
+        ),
+        _make_rich_raw_item(
+            303,
+            "Deadlift Session",
+            state="Closed",
+            iteration="Life\\Iteration 2",
+            remaining=0.0,
+            completed=1.0,
+            tags="workout",
+            closed_date="2026-12-15T16:30:00Z",  # Dec 15 8:30am PT
+            comment_count=2,
+        ),
+        _make_rich_raw_item(
+            304,
+            "Yesterday Evening PT",
+            state="Closed",
+            iteration="Life\\Iteration 2",
+            remaining=0.0,
+            completed=0.5,
+            tags="workout",
+            closed_date="2026-12-15T03:00:00Z",  # Dec 14 7:00pm PT
+            comment_count=1,
+        ),
+    ]
+    nodes = {
+        "children": [
+            {
+                "name": "Iteration 1",
+                "identifier": "id-1",
+                "attributes": {"startDate": "2026-12-06T00:00:00Z", "finishDate": "2026-12-12T00:00:00Z"},
+            },
+            {
+                "name": "Iteration 2",
+                "identifier": "id-2",
+                "attributes": {"startDate": "2026-12-13T00:00:00Z", "finishDate": "2026-12-19T00:00:00Z"},
+            },
+        ]
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "POST" and "/wit/wiql" in url:
+            return httpx.Response(200, json={"workItems": [{"id": i["id"]} for i in items]})
+        if request.method == "GET" and "/wit/workitems?" in url:
+            return httpx.Response(200, json={"value": items})
+        if request.method == "GET" and "/classificationnodes/Iterations" in url:
+            return httpx.Response(200, json=nodes)
+        if request.method == "GET" and "/comments" in url:
+            wid = int(url.split("/workItems/")[1].split("/")[0])
+            org = url.split("https://dev.azure.com/")[1].split("/")[0]
+            pat = _decode_basic_pat(request.headers["Authorization"])
+            comment_requests.append((wid, org, pat))
+            if wid == 304:
+                return httpx.Response(503, json={"message": "Temporary comments outage"})
+            return httpx.Response(
+                200,
+                json={
+                    "comments": [
+                        {
+                            "id": 1,
+                            "text": f"Notes for #{wid}",
+                            "createdBy": {"displayName": "Daniel"},
+                            "createdDate": "2026-12-15T17:00:00Z",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        "ado_mcp.server.httpx.Client",
+        lambda *a, **kw: orig_client(transport=httpx.MockTransport(handler)),
+    )
+
+    # 1. Verify multi-tenant ContextVar is preserved in concurrent comment fetches & CommentCount==0 skipped
+    tok = set_request_context(RequestADOContext(org="tenant-retro", pat="pat-retro-secret"))
+    try:
+        res = json.loads(
+            ado_get_closed_items(["Life"], since="7d", include_comments=True, timezone="America/Los_Angeles")
+        )
+    finally:
+        reset_request_context(tok)
+
+    assert res["count"] == 4
+    fetched_ids = {wid for wid, _, _ in comment_requests}
+    assert 302 not in fetched_ids  # CommentCount == 0 skipped!
+    assert fetched_ids == {301, 303, 304}
+    assert all(org == "tenant-retro" and pat == "pat-retro-secret" for _, org, pat in comment_requests)
+
+    by_id = {it["id"]: it for it in res["items"]}
+    assert by_id[301]["comments"][0]["text"] == "Notes for #301"
+    assert "comments" not in by_id[302]
+    assert "HTTP 503" in by_id[304]["comments_error"]
+
+    # 2. "What closed today" in America/Los_Angeles excludes #304 (Dec 14 7pm PT) and keeps #303
+    today_closed = json.loads(
+        ado_get_closed_items(["Life"], since="today", include_comments=False, timezone="America/Los_Angeles")
+    )
+    assert [i["id"] for i in today_closed["items"]] == [303]
+
+    # 3. iteration="@previous" without since returns all closed items from Iteration 1
+    prev_closed = json.loads(
+        ado_get_closed_items(["Life"], iteration="@previous", include_comments=False, timezone="America/Los_Angeles")
+    )
+    assert sorted(i["id"] for i in prev_closed["items"]) == [301, 302]
+
+
+def test_batch_create_work_items_validation_dedup_temp_ids_and_partial_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch create validates upfront, deduplicates iteration checks, wires temp_ids, and reports partial failures."""
+    iter_get_count = 0
+    created_posts: List[List[Dict[str, Any]]] = []
+    next_id = 1000
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal iter_get_count, next_id
+        url = str(request.url)
+        body = json.loads(request.content.decode("utf-8")) if request.content else None
+        if request.method == "GET" and "/classificationnodes/Iterations" in url:
+            iter_get_count += 1
+            return httpx.Response(
+                200,
+                json={
+                    "children": [
+                        {
+                            "name": "Iteration 4",
+                            "identifier": "id-4",
+                            "attributes": {"startDate": "2026-12-20T00:00:00Z", "finishDate": "2026-12-26T00:00:00Z"},
+                        }
+                    ]
+                },
+            )
+        if request.method == "POST" and "/teamsettings/iterations" in url:
+            return httpx.Response(200, json={})
+        if request.method == "POST" and "/wit/workitems/$" in url:
+            title = next(op["value"] for op in body if op["path"] == "/fields/System.Title")
+            if title == "Boom Item":
+                return httpx.Response(500, json={"message": "ADO transient failure"})
+            created_posts.append(body)
+            next_id += 1
+            fin = next((op["value"] for op in body if op["path"] == "/fields/Microsoft.VSTS.Scheduling.FinishDate"), None)
+            rem = next((op["value"] for op in body if op["path"] == "/fields/Microsoft.VSTS.Scheduling.RemainingWork"), 0.0)
+            raw = _make_rich_raw_item(
+                next_id,
+                title,
+                wi_type="Task",
+                iteration="Life\\Iteration 4",
+                finish_date=fin,
+                remaining=rem,
+                description="Full body should not be echoed",
+                desc_format="markdown",
+            )
+            return httpx.Response(200, json=raw)
+        return httpx.Response(404)
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        "ado_mcp.server.httpx.Client",
+        lambda *a, **kw: orig_client(transport=httpx.MockTransport(handler)),
+    )
+
+    # 1. Upfront validation rejects bad item BEFORE any HTTP writes
+    with pytest.raises(ToolError, match="missing required field 'title'"):
+        ado_batch_create_work_items(
+            project="Life",
+            items=[{"title": "Good"}, {"remaining_work": 1.0}],
+        )
+    assert len(created_posts) == 0
+
+    with pytest.raises(ToolError, match="unknown or forward parent_id"):
+        ado_batch_create_work_items(
+            project="Life",
+            items=[{"title": "Child first", "parent_id": "FUTURE_PARENT"}],
+        )
+    assert len(created_posts) == 0
+
+    # 2. 14-item batch (week of workouts + cleaning) ensures Iteration 4 only ONCE and wires temp_ids + chaining
+    week_items: List[Dict[str, Any]] = [
+        {"temp_id": "P1", "title": "Weekly Plan", "work_item_type": "User Story"},
+    ]
+    for day in range(1, 14):
+        week_items.append(
+            {
+                "title": f"Routine #{day}",
+                "remaining_work": 0.5,
+                "due_date": f"2026-12-{10 + day:02d}",
+                "parent_id": "P1",
+                "description": f"- Checklist for day {day}",
+            }
+        )
+
+    res = json.loads(
+        ado_batch_create_work_items(
+            project="Life",
+            items=week_items,
+            default_iteration_path="Life\\Iteration 4",
+            default_tags=["routine"],
+            chain_sequentially=True,
+        )
+    )
+    assert res["status"] == "batch_created"
+    assert res["count"] == 14
+    assert iter_get_count == 1  # deduplicated once for the entire 14-item batch!
+    assert res["created"][0]["temp_id"] == "P1"
+    assert res["created"][1]["due_date"] == "2026-12-11"
+    assert "description" not in res["created"][1]  # slim write reply!
+    assert res["created"][1]["description_format"] == "markdown"
+
+    # Second item wired to parent #1001 AND predecessor #1001
+    second_ops = created_posts[1]
+    assert any(
+        isinstance(op.get("value"), dict)
+        and op["value"].get("rel") == HIERARCHY_PARENT_REL
+        and op["value"].get("url", "").endswith("/1001")
+        for op in second_ops
+    )
+    assert any(
+        isinstance(op.get("value"), dict)
+        and op["value"].get("rel") == DEPENDENCY_PRED_REL
+        and op["value"].get("url", "").endswith("/1001")
+        for op in second_ops
+    )
+
+    # 3. Partial failure reports already-created IDs
+    with pytest.raises(ToolError) as exc_info:
+        ado_batch_create_work_items(
+            project="Life",
+            items=[{"title": "Created OK"}, {"title": "Boom Item"}],
+        )
+    assert "Created OK" in str(exc_info.value)
+    assert "#1015" in str(exc_info.value)
+
+
+def test_batch_complete_work_items_tf401320_caching_and_partial_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch complete uses 1 batch GET, caches states per type, clears RemainingWork via remove, and reports partial failure."""
+    rem_path = "/fields/Microsoft.VSTS.Scheduling.RemainingWork"
+    comp_path = "/fields/Microsoft.VSTS.Scheduling.CompletedWork"
+    batch_get_count = 0
+    states_get_count = 0
+    patches: Dict[int, List[Dict[str, Any]]] = {}
+
+    raw_items = {
+        201: _make_rich_raw_item(201, "Workout Mon", remaining=1.0, estimate=1.0),
+        202: _make_rich_raw_item(202, "Clean Bath", remaining=0.5, estimate=0.5),
+        203: _make_rich_raw_item(203, "No Rem Field", remaining=None, estimate=None),
+        204: _make_rich_raw_item(204, "Will Fail Patch", remaining=1.0, estimate=1.0),
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal batch_get_count, states_get_count
+        url = str(request.url)
+        if request.method == "GET" and "/wit/workitems?" in url:
+            batch_get_count += 1
+            ids_str = url.split("ids=")[1].split("&")[0]
+            wanted = [int(x) for x in ids_str.split(",")]
+            return httpx.Response(200, json={"value": [raw_items[i] for i in wanted if i in raw_items]})
+        if request.method == "GET" and "/wit/workitemtypes/Task/states" in url:
+            states_get_count += 1
+            return httpx.Response(200, json={"value": [{"name": "Closed", "category": "Completed"}]})
+        if request.method == "PATCH" and "/wit/workitems/" in url:
+            wid = int(url.split("/wit/workitems/")[1].split("?")[0])
+            if wid == 204:
+                return httpx.Response(500, json={"message": "Patch rejected"})
+            body = json.loads(request.content.decode("utf-8"))
+            patches[wid] = body
+            comp_val = next((op["value"] for op in body if op["path"] == comp_path), 0.0)
+            return httpx.Response(
+                200,
+                json=_make_rich_raw_item(wid, raw_items[wid]["fields"]["System.Title"], state="Closed", remaining=None, completed=comp_val),
+            )
+        return httpx.Response(404)
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        "ado_mcp.server.httpx.Client",
+        lambda *a, **kw: orig_client(transport=httpx.MockTransport(handler)),
+    )
+
+    # 1. Upfront duplicate validation
+    with pytest.raises(ToolError, match="Duplicate work item ID"):
+        ado_batch_complete_work_items(project="Life", work_item_ids=[201], items=[{"id": 201}])
+
+    # 2. Missing item ID fails before any PATCH
+    with pytest.raises(ToolError, match="not found"):
+        ado_batch_complete_work_items(project="Life", work_item_ids=[201, 9999])
+    assert len(patches) == 0
+
+    # 3. Clean batch complete mixing work_item_ids + per-item specs
+    batch_get_count = 0
+    states_get_count = 0
+    res = json.loads(
+        ado_batch_complete_work_items(
+            project="Life",
+            work_item_ids=[201, 203],
+            items=[{"id": 202, "completed_work": 0.75, "comment": "Deep cleaned"}],
+            comment="Weekly closeout",
+        )
+    )
+    assert res["status"] == "batch_completed"
+    assert res["count"] == 3
+    assert batch_get_count == 1
+    assert states_get_count == 1  # cached across all 3 Tasks!
+
+    # #201: removed RemainingWork, inferred CompletedWork=1.0, default comment
+    assert {"op": "remove", "path": rem_path} in patches[201]
+    assert {"op": "add", "path": comp_path, "value": 1.0} in patches[201]
+    assert {"op": "add", "path": "/fields/System.History", "value": "Weekly closeout"} in patches[201]
+    # #202: custom CompletedWork=0.75 and custom comment
+    assert {"op": "add", "path": comp_path, "value": 0.75} in patches[202]
+    assert {"op": "add", "path": "/fields/System.History", "value": "Deep cleaned"} in patches[202]
+    # #203: RemainingWork absent -> no remove op emitted
+    assert not any(op["path"] == rem_path for op in patches[203])
+
+    # 4. Partial failure reports already-completed IDs
+    with pytest.raises(ToolError) as exc_info:
+        ado_batch_complete_work_items(project="Life", work_item_ids=[201, 204])
+    assert "#201" in str(exc_info.value)
+    assert "Patch rejected" in str(exc_info.value)
+
+
+def test_board_state_payload_size_reduction_142_items(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies dramatic character reduction on a realistic 142-item board (unfiltered, filtered, and week summary)."""
+    monkeypatch.setattr("ado_mcp.server.resolve_today", lambda tz=None: date(2026, 12, 15))
+    monkeypatch.setattr("ado_mcp.ado_client.resolve_today", lambda tz=None: date(2026, 12, 15))
+
+    raw_items = [
+        _make_rich_raw_item(
+            idx,
+            f"Work Item #{idx} — Realistic Title",
+            wi_type="Task" if idx % 4 != 0 else "User Story",
+            state="New" if idx % 3 != 0 else "Active",
+            iteration=f"Life\\Iteration {(idx % 4) + 1}",
+            remaining=1.0 if idx % 4 != 0 else 0.0,
+            estimate=1.0 if idx % 4 != 0 else 0.0,
+            finish_date="2026-12-15T00:00:00Z" if idx <= 3 else (f"2026-12-{(idx % 10) + 18:02d}T00:00:00Z" if idx % 3 == 0 else None),
+            tags="workout" if idx % 5 == 0 else ("cleaning" if idx % 7 == 0 else None),
+            description="## Routine details\n- Step 1\n- Step 2\n- Step 3" * 4,
+            desc_format="markdown",
+        )
+        for idx in range(1, 143)
+    ]
+    nodes = {
+        "children": [
+            {
+                "name": f"Iteration {k}",
+                "identifier": f"id-{k}",
+                "attributes": {
+                    "startDate": f"2026-12-{6 + (k - 1) * 7:02d}T00:00:00Z",
+                    "finishDate": f"2026-12-{12 + (k - 1) * 7:02d}T00:00:00Z",
+                },
+            }
+            for k in range(1, 4)
+        ]
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "POST" and "/wit/wiql" in url:
+            return httpx.Response(200, json={"workItems": [{"id": i["id"]} for i in raw_items]})
+        if request.method == "GET" and "/wit/workitems?" in url:
+            return httpx.Response(200, json={"value": raw_items})
+        if request.method == "GET" and "/classificationnodes/Iterations" in url:
+            return httpx.Response(200, json=nodes)
+        return httpx.Response(404)
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        "ado_mcp.server.httpx.Client",
+        lambda *a, **kw: orig_client(transport=httpx.MockTransport(handler)),
+    )
+
+    # Compare legacy-like verbose payload (drop_nulls=False, include_deadlines=True, pretty-printed)
+    # vs new default compact board vs morning brief vs week hours summary!
+    verbose_dict = json.loads(
+        ado_get_board_state(["Life"], drop_nulls=False, include_deadlines=True, timezone="UTC")
+    )
+    legacy_pretty_size = len(json.dumps(verbose_dict, indent=2))
+
+    new_default_board = ado_get_board_state(["Life"], timezone="UTC")
+    morning_brief = ado_get_today_items(["Life"], timezone="UTC")
+    week_summary = ado_get_week_hours_summary(["Life"], weekly_cap=20.0, timezone="UTC")
+
+    # Default unfiltered board should be >65% smaller than legacy pretty+nulls+deadlines
+    assert len(new_default_board) < legacy_pretty_size * 0.35
+    # Morning brief & week hours summary should each be tiny (< 3,000 chars)
+    assert len(morning_brief) < 3000
+    assert len(week_summary) < 1000
+
 
 
 

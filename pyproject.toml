@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ado-mcp"
-version = "0.4.1"
+version = "0.5.0"
 description = "Multi-tenant Azure DevOps Agile Organizer & Sprint Rebalancer MCP server (REST API v7.1)"
 readme = "README.md"
 requires-python = ">=3.11"

@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import base64
+import contextvars
 import logging
-from datetime import date, datetime, timedelta
-from typing import Any, Dict, List, Optional, Sequence
+import re
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, time, timedelta, timezone
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 import httpx
 
-from ado_mcp.context import resolve_ado_config, resolve_assigned_to, resolve_today
+from ado_mcp.context import resolve_ado_config, resolve_assigned_to, resolve_timezone, resolve_today
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +25,70 @@ CLOSED_STATES = frozenset({"Closed", "Removed", "Done"})
 CLOSED_STATES_LOWER = frozenset(s.lower() for s in CLOSED_STATES)
 COMPLETED_WORK_STATES = frozenset({"Closed", "Done"})
 COMPLETED_WORK_STATES_LOWER = frozenset(s.lower() for s in COMPLETED_WORK_STATES)
+
+VALID_ITEM_FIELDS = frozenset(
+    {
+        "id",
+        "project",
+        "type",
+        "title",
+        "state",
+        "assigned_to",
+        "iteration_path",
+        "area_path",
+        "remaining_work",
+        "original_estimate",
+        "completed_work",
+        "stack_rank",
+        "priority",
+        "due_date",
+        "target_date",
+        "start_date",
+        "created_date",
+        "changed_date",
+        "closed_date",
+        "tags",
+        "parent_id",
+        "children_ids",
+        "predecessors",
+        "successors",
+        "description",
+        "description_format",
+        "acceptance_criteria",
+        "comments",
+        "comments_error",
+        "days_overdue",
+    }
+)
+
+DEFAULT_SEARCH_FIELDS: Tuple[str, ...] = (
+    "id",
+    "project",
+    "type",
+    "title",
+    "state",
+    "parent_id",
+    "iteration_path",
+    "due_date",
+    "remaining_work",
+    "tags",
+)
+
+DEFAULT_CLOSED_FIELDS: Tuple[str, ...] = (
+    "id",
+    "project",
+    "type",
+    "title",
+    "state",
+    "iteration_path",
+    "due_date",
+    "closed_date",
+    "completed_work",
+    "tags",
+    "parent_id",
+)
+
+_RELATIVE_DAYS_RE = re.compile(r"^(\d+)d$", re.IGNORECASE)
 
 
 def is_closed_state(state: Optional[str]) -> bool:
@@ -133,6 +201,93 @@ def parse_ado_date(iso_str: Optional[str]) -> Optional[date]:
         return None
 
 
+def parse_ado_datetime(iso_str: Optional[str]) -> Optional[datetime]:
+    """Parses an ADO ISO-8601 timestamp into a timezone-aware UTC datetime."""
+    if not iso_str:
+        return None
+    try:
+        dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def resolve_date_keyword(value: str, today: date) -> date:
+    """
+    Resolves a YYYY-MM-DD date, ISO timestamp, or relative keyword
+    ('today', 'yesterday', 'tomorrow', 'this_week', 'last_week', 'Nd') to a calendar date.
+    """
+    s = value.strip()
+    if not s:
+        raise ValueError("Date filter value cannot be empty.")
+    low = s.lower()
+    if low == "today":
+        return today
+    if low == "yesterday":
+        return today - timedelta(days=1)
+    if low == "tomorrow":
+        return today + timedelta(days=1)
+    if low == "this_week":
+        return current_or_previous_sunday(today)
+    if low == "last_week":
+        return current_or_previous_sunday(today) - timedelta(days=7)
+    rel_match = _RELATIVE_DAYS_RE.fullmatch(low)
+    if rel_match:
+        return today - timedelta(days=int(rel_match.group(1)))
+    if len(s) == 10 and s[4] == "-" and s[7] == "-":
+        return date.fromisoformat(s)
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).date()
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid date value '{value}'. Use YYYY-MM-DD, ISO-8601 datetime, or one of: "
+            "'today', 'yesterday', 'tomorrow', 'this_week', 'last_week', '<N>d' (e.g. '7d')."
+        ) from exc
+
+
+def resolve_datetime_bound(
+    value: str,
+    *,
+    today: date,
+    tz_name: Optional[str] = None,
+    end_of_day: bool = False,
+) -> datetime:
+    """
+    Resolves a date keyword, YYYY-MM-DD, or ISO-8601 timestamp into a UTC-aware datetime
+    anchored in the caller's IANA timezone (or local timezone if unconfigured).
+    """
+    s = value.strip()
+    if not s:
+        raise ValueError("Datetime filter value cannot be empty.")
+    tz = ZoneInfo(tz_name) if tz_name else datetime.now().astimezone().tzinfo
+    assert tz is not None
+
+    if s[0].isdigit() and ("T" in s or "t" in s or (" " in s and ":" in s)):
+        try:
+            dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError(f"Invalid ISO-8601 datetime '{value}'.") from exc
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=tz)
+        return dt.astimezone(timezone.utc)
+
+    cal_date = resolve_date_keyword(s, today)
+    bound_time = time(23, 59, 59, 999999) if end_of_day else time.min
+    return datetime.combine(cal_date, bound_time, tzinfo=tz).astimezone(timezone.utc)
+
+
+def format_ado_utc_timestamp(dt: datetime) -> str:
+    """Formats a datetime as an ADO WIQL UTC timestamp string (YYYY-MM-DDTHH:MM:SSZ)."""
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _escape_wiql_str(value: str) -> str:
+    """Escapes single quotes for safe interpolation inside WIQL single-quoted literals."""
+    return value.replace("'", "''")
+
+
 def format_tags(tags: Optional[Sequence[str] | str]) -> Optional[str]:
     if tags is None:
         return None
@@ -171,6 +326,28 @@ def normalize_field_format(
     return normalized
 
 
+def validate_fields(fields: Sequence[str]) -> List[str]:
+    """Validates requested work item projection field names and preserves order."""
+    cleaned: List[str] = []
+    unknown: List[str] = []
+    for f in fields:
+        name = str(f).strip()
+        if not name:
+            continue
+        if name not in VALID_ITEM_FIELDS:
+            unknown.append(name)
+        elif name not in cleaned:
+            cleaned.append(name)
+    if unknown:
+        valid_str = ", ".join(sorted(VALID_ITEM_FIELDS))
+        raise ValueError(
+            f"Unknown work item field(s): {', '.join(unknown)}. Valid fields: {valid_str}."
+        )
+    if not cleaned:
+        raise ValueError("fields must contain at least one valid field name when provided.")
+    return cleaned
+
+
 def hydrate_work_item(
     raw: Dict[str, Any],
     project: str,
@@ -198,15 +375,33 @@ def hydrate_work_item(
         elif rel_type == DEPENDENCY_SUCC_REL:
             successors.append(target_id)
 
+    wi_type = fields.get("System.WorkItemType")
+
     due_date_raw = fields.get("Microsoft.VSTS.Scheduling.DueDate")
     finish_date_raw = fields.get("Microsoft.VSTS.Scheduling.FinishDate")
     target_date_raw = fields.get("Microsoft.VSTS.Scheduling.TargetDate")
     start_date_raw = fields.get("Microsoft.VSTS.Scheduling.StartDate")
 
-    due_iso = parse_ado_date(due_date_raw).isoformat() if due_date_raw and parse_ado_date(due_date_raw) else None
-    finish_iso = parse_ado_date(finish_date_raw).isoformat() if finish_date_raw and parse_ado_date(finish_date_raw) else None
-    target_iso = parse_ado_date(target_date_raw).isoformat() if target_date_raw and parse_ado_date(target_date_raw) else None
-    start_iso = parse_ado_date(start_date_raw).isoformat() if start_date_raw and parse_ado_date(start_date_raw) else None
+    due_dt = parse_ado_date(due_date_raw)
+    finish_dt = parse_ado_date(finish_date_raw)
+    target_dt = parse_ado_date(target_date_raw)
+    start_dt = parse_ado_date(start_date_raw)
+
+    due_iso = due_dt.isoformat() if due_dt else None
+    finish_iso = finish_dt.isoformat() if finish_dt else None
+    target_iso = target_dt.isoformat() if target_dt else None
+    start_iso = start_dt.isoformat() if start_dt else None
+
+    # Unify ADO's type-specific scheduling date fields into a single canonical `due_date`
+    # matching build_field_patches: Task/User Story -> FinishDate, Feature/Epic -> TargetDate, others -> DueDate.
+    if wi_type in ("Task", "User Story"):
+        effective_due = finish_iso or due_iso or target_iso
+    elif wi_type in ("Feature", "Epic"):
+        effective_due = target_iso or due_iso or finish_iso
+    else:
+        effective_due = due_iso or finish_iso or target_iso
+
+    distinct_target = target_iso if (target_iso and target_iso != effective_due) else None
 
     assigned_raw = fields.get("System.AssignedTo")
     if isinstance(assigned_raw, dict):
@@ -223,7 +418,7 @@ def hydrate_work_item(
     item: Dict[str, Any] = {
         "id": raw["id"],
         "project": project,
-        "type": fields.get("System.WorkItemType"),
+        "type": wi_type,
         "title": fields.get("System.Title"),
         "state": fields.get("System.State"),
         "assigned_to": assigned_to,
@@ -234,11 +429,12 @@ def hydrate_work_item(
         "completed_work": float(fields.get("Microsoft.VSTS.Scheduling.CompletedWork") or 0.0),
         "stack_rank": float(fields.get("Microsoft.VSTS.Common.StackRank") or 1000000.0),
         "priority": fields.get("Microsoft.VSTS.Common.Priority"),
-        "due_date": due_iso,
-        "finish_date": finish_iso,
-        "target_date": target_iso,
+        "due_date": effective_due,
+        "target_date": distinct_target,
         "start_date": start_iso,
-        "deadline": due_iso or finish_iso or target_iso,
+        "created_date": fields.get("System.CreatedDate"),
+        "changed_date": fields.get("System.ChangedDate"),
+        "closed_date": fields.get("Microsoft.VSTS.Common.ClosedDate"),
         "tags": parse_tags(fields.get("System.Tags")),
         "parent_id": parent_id,
         "children_ids": children_ids,
@@ -253,6 +449,102 @@ def hydrate_work_item(
         if fields.get("Microsoft.VSTS.Common.AcceptanceCriteria"):
             item["acceptance_criteria"] = fields.get("Microsoft.VSTS.Common.AcceptanceCriteria")
     return item
+
+
+def shape_work_item(
+    item: Dict[str, Any],
+    *,
+    fields: Optional[Sequence[str]] = None,
+    drop_nulls: bool = True,
+    omit_project: bool = False,
+    omit_default_area: bool = True,
+) -> Dict[str, Any]:
+    """
+    Projects a hydrated work item to caller-selected fields and optionally prunes
+    nulls, empty collections/strings, redundant project/area values, and zero non-Task hours.
+    """
+    if fields is not None:
+        selected = validate_fields(fields)
+        out: Dict[str, Any] = {}
+        for k in selected:
+            if k in item:
+                out[k] = item[k]
+        if not drop_nulls:
+            return out
+        pruned: Dict[str, Any] = {}
+        has_comments_err = bool(item.get("comments_error"))
+        for k, v in out.items():
+            if k == "comments" and has_comments_err:
+                pruned[k] = v
+                continue
+            if v is None or v == [] or v == "":
+                continue
+            pruned[k] = v
+        return pruned
+
+    result = dict(item)
+    if omit_project:
+        result.pop("project", None)
+
+    if not drop_nulls:
+        return result
+
+    proj_name = item.get("project")
+    if omit_default_area and proj_name and result.get("area_path") == proj_name:
+        result.pop("area_path", None)
+
+    wi_type = item.get("type")
+    if wi_type != "Task":
+        for wk in ("remaining_work", "original_estimate", "completed_work"):
+            if result.get(wk) == 0.0:
+                result.pop(wk, None)
+    else:
+        for wk in ("original_estimate", "completed_work"):
+            if result.get(wk) == 0.0:
+                result.pop(wk, None)
+        if result.get("remaining_work") == 0.0 and is_closed_state(item.get("state")):
+            result.pop("remaining_work", None)
+
+    has_comments_err = bool(result.get("comments_error"))
+    pruned_full: Dict[str, Any] = {}
+    for k, v in result.items():
+        if k == "comments" and has_comments_err:
+            pruned_full[k] = v
+            continue
+        if v is None or v == [] or v == "":
+            continue
+        pruned_full[k] = v
+    return pruned_full
+
+
+def format_write_summary(
+    item: Dict[str, Any],
+    *,
+    include_description_format: bool = False,
+) -> Dict[str, Any]:
+    """Returns a compact confirmation summary for create/update/complete/split write replies."""
+    summary: Dict[str, Any] = {
+        "id": item["id"],
+        "title": item.get("title"),
+        "state": item.get("state"),
+    }
+    if item.get("iteration_path"):
+        summary["iteration_path"] = item["iteration_path"]
+    if item.get("due_date"):
+        summary["due_date"] = item["due_date"]
+    if item.get("parent_id") is not None:
+        summary["parent_id"] = item["parent_id"]
+
+    wi_type = item.get("type")
+    rem = float(item.get("remaining_work") or 0.0)
+    comp = float(item.get("completed_work") or 0.0)
+    if wi_type == "Task" or rem > 0.0:
+        summary["remaining_work"] = rem
+    if comp > 0.0 or (wi_type == "Task" and is_completed_work_state(item.get("state"))):
+        summary["completed_work"] = comp
+    if include_description_format and item.get("description_format"):
+        summary["description_format"] = item["description_format"]
+    return summary
 
 
 def list_projects(client: httpx.Client) -> List[Dict[str, Any]]:
@@ -285,6 +577,410 @@ def list_projects(client: httpx.Client) -> List[Dict[str, Any]]:
     return projects
 
 
+def fetch_work_items_by_ids(
+    client: httpx.Client,
+    project: str,
+    ids: Sequence[int],
+    *,
+    include_descriptions: bool = False,
+    fields: Optional[Sequence[str]] = None,
+    comment_counts_out: Optional[Dict[int, int]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Batch-fetches work items by ID (chunks of 200).
+    When `fields` is provided, requests only those raw ADO field reference names (no $expand=relations)
+    and returns raw ADO dicts; otherwise expands relations and returns hydrated work item dicts.
+    """
+    unique_ids = list(dict.fromkeys(int(i) for i in ids))
+    if not unique_ids:
+        return []
+
+    results: List[Dict[str, Any]] = []
+    for i in range(0, len(unique_ids), 200):
+        chunk = ",".join(str(x) for x in unique_ids[i : i + 200])
+        if fields:
+            fields_param = ",".join(fields)
+            items_url = (
+                f"{project_api_url(project)}/wit/workitems"
+                f"?ids={chunk}&fields={quote(fields_param, safe=',.')}&api-version={API_VERSION}"
+            )
+        else:
+            items_url = (
+                f"{project_api_url(project)}/wit/workitems"
+                f"?ids={chunk}&$expand=relations&api-version={API_VERSION}"
+            )
+        r = client.get(items_url, headers=auth_headers())
+        raise_for_ado_status(r, f"hydrate_work_items({project})")
+        for raw in r.json().get("value", []):
+            if fields:
+                results.append(raw)
+            else:
+                raw_fields = raw.get("fields") or {}
+                if comment_counts_out is not None and "System.CommentCount" in raw_fields:
+                    try:
+                        comment_counts_out[raw["id"]] = int(raw_fields["System.CommentCount"])
+                    except (TypeError, ValueError):
+                        pass
+                results.append(hydrate_work_item(raw, project, include_description=include_descriptions))
+    return results
+
+
+def _resolve_iteration_filter(
+    client: httpx.Client,
+    project: str,
+    iteration: str,
+    *,
+    today: date,
+    iteration_nodes: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[Optional[str], bool]:
+    """
+    Resolves an iteration filter ('@current', '@previous', full path, relative path, or leaf name)
+    to `(exact_iteration_path, matched_or_unresolvable)`.
+    Returns `(None, False)` when '@current' or '@previous' does not exist in the project.
+    """
+    cleaned = iteration.strip().strip("\\")
+    if not cleaned:
+        raise ValueError("iteration filter cannot be empty.")
+    low = cleaned.lower()
+
+    if low in ("@current", "@previous"):
+        nodes = iteration_nodes if iteration_nodes is not None else get_iteration_nodes(client, project)
+        if low == "@current":
+            for n in nodes:
+                attrs = n.get("attributes") or {}
+                if classify_iteration_timeframe(attrs.get("startDate"), attrs.get("finishDate"), today=today) == "current":
+                    return n.get("iteration_path") or f"{project}\\{n['name']}", True
+            return None, False
+        past_nodes: List[Tuple[date, str]] = []
+        for n in nodes:
+            attrs = n.get("attributes") or {}
+            if classify_iteration_timeframe(attrs.get("startDate"), attrs.get("finishDate"), today=today) == "past":
+                f_dt = parse_ado_date(attrs.get("finishDate")) or date.min
+                path = n.get("iteration_path") or f"{project}\\{n['name']}"
+                past_nodes.append((f_dt, path))
+        if not past_nodes:
+            return None, False
+        past_nodes.sort(key=lambda pair: pair[0])
+        return past_nodes[-1][1], True
+
+    if low.startswith(f"{project.lower()}\\") or low == project.lower():
+        return cleaned, True
+
+    if iteration_nodes is not None:
+        for n in iteration_nodes:
+            path = n.get("iteration_path") or f"{project}\\{n['name']}"
+            rel = (n.get("relative_path") or n.get("name") or "").strip("\\")
+            leaf = path.split("\\")[-1]
+            if rel.lower() == low or leaf.lower() == low or path.lower() == low:
+                return path, True
+
+    if "\\" in cleaned:
+        return f"{project}\\{cleaned}", True
+    return None, True
+
+
+def query_project_items(
+    client: httpx.Client,
+    project: str,
+    *,
+    include_done: bool = False,
+    include_descriptions: bool = False,
+    states: Optional[Sequence[str]] = None,
+    work_item_types: Optional[Sequence[str]] = None,
+    tags: Optional[Sequence[str]] = None,
+    tag_match: str = "any",
+    iteration: Optional[str] = None,
+    iteration_nodes: Optional[List[Dict[str, Any]]] = None,
+    query: Optional[str] = None,
+    search_descriptions: bool = False,
+    due_on: Optional[str] = None,
+    due_before: Optional[str] = None,
+    due_after: Optional[str] = None,
+    changed_since: Optional[str] = None,
+    closed_since: Optional[str] = None,
+    closed_until: Optional[str] = None,
+    today: Optional[date] = None,
+    timezone_name: Optional[str] = None,
+    comment_counts_out: Optional[Dict[int, int]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Queries work items in a project using server-side WIQL filtering (with automatic fallback
+    for process templates missing optional scheduling date fields) plus exact Python post-filtering.
+    """
+    norm_tag_match = (tag_match or "any").strip().lower()
+    if norm_tag_match not in ("any", "all"):
+        raise ValueError(f"Invalid tag_match '{tag_match}'. Expected 'any' or 'all'.")
+
+    eff_tz = resolve_timezone(timezone_name)
+    ref_today = today or resolve_today(eff_tz)
+
+    norm_states = [s.strip() for s in (states or []) if s and str(s).strip()]
+    norm_types = [t.strip() for t in (work_item_types or []) if t and str(t).strip()]
+    norm_tags = [t.strip() for t in (tags or []) if t and str(t).strip()]
+    norm_query = query.strip() if query and query.strip() else None
+
+    due_on_dt = resolve_date_keyword(due_on, ref_today) if due_on else None
+    due_before_dt = resolve_date_keyword(due_before, ref_today) if due_before else None
+    due_after_dt = resolve_date_keyword(due_after, ref_today) if due_after else None
+
+    changed_since_dt = (
+        resolve_datetime_bound(changed_since, today=ref_today, tz_name=eff_tz, end_of_day=False)
+        if changed_since
+        else None
+    )
+    closed_since_dt = (
+        resolve_datetime_bound(closed_since, today=ref_today, tz_name=eff_tz, end_of_day=False)
+        if closed_since
+        else None
+    )
+    closed_until_dt = (
+        resolve_datetime_bound(closed_until, today=ref_today, tz_name=eff_tz, end_of_day=True)
+        if closed_until
+        else None
+    )
+
+    resolved_iter_path: Optional[str] = None
+    raw_iter_leaf: Optional[str] = None
+    if iteration:
+        resolved_iter_path, iter_exists = _resolve_iteration_filter(
+            client, project, iteration, today=ref_today, iteration_nodes=iteration_nodes
+        )
+        if not iter_exists:
+            return []
+        if resolved_iter_path is None:
+            raw_iter_leaf = iteration.strip().strip("\\").lower()
+
+    effective_include_done = bool(
+        include_done
+        or closed_since_dt is not None
+        or closed_until_dt is not None
+        or any(is_closed_state(s) for s in norm_states)
+    )
+
+    base_clauses: List[str] = ["[System.TeamProject] = @project"]
+    if norm_states:
+        quoted = ", ".join(f"'{_escape_wiql_str(s)}'" for s in norm_states)
+        base_clauses.append(f"[System.State] IN ({quoted})")
+    elif not effective_include_done:
+        base_clauses.append("[System.State] NOT IN ('Closed', 'Removed', 'Done')")
+
+    if norm_types:
+        quoted = ", ".join(f"'{_escape_wiql_str(t)}'" for t in norm_types)
+        base_clauses.append(f"[System.WorkItemType] IN ({quoted})")
+
+    if norm_tags:
+        joiner = " AND " if norm_tag_match == "all" else " OR "
+        tag_expr = joiner.join(f"[System.Tags] CONTAINS '{_escape_wiql_str(t)}'" for t in norm_tags)
+        base_clauses.append(f"({tag_expr})")
+
+    if resolved_iter_path:
+        base_clauses.append(f"[System.IterationPath] = '{_escape_wiql_str(resolved_iter_path)}'")
+
+    if norm_query:
+        esc_q = _escape_wiql_str(norm_query)
+        if search_descriptions:
+            base_clauses.append(
+                f"([System.Title] CONTAINS '{esc_q}' OR [System.Description] CONTAINS '{esc_q}')"
+            )
+        else:
+            base_clauses.append(f"[System.Title] CONTAINS '{esc_q}'")
+
+    uses_time_precision = False
+    if changed_since_dt is not None:
+        base_clauses.append(f"[System.ChangedDate] >= '{format_ado_utc_timestamp(changed_since_dt)}'")
+        uses_time_precision = True
+    if closed_since_dt is not None:
+        base_clauses.append(
+            f"[Microsoft.VSTS.Common.ClosedDate] >= '{format_ado_utc_timestamp(closed_since_dt)}'"
+        )
+        uses_time_precision = True
+    if closed_until_dt is not None:
+        base_clauses.append(
+            f"[Microsoft.VSTS.Common.ClosedDate] <= '{format_ado_utc_timestamp(closed_until_dt)}'"
+        )
+        uses_time_precision = True
+
+    due_clauses: List[str] = []
+    date_fields = (
+        "[Microsoft.VSTS.Scheduling.DueDate]",
+        "[Microsoft.VSTS.Scheduling.FinishDate]",
+        "[Microsoft.VSTS.Scheduling.TargetDate]",
+    )
+    if due_on_dt is not None:
+        lo = (due_on_dt - timedelta(days=1)).isoformat()
+        hi = (due_on_dt + timedelta(days=1)).isoformat()
+        due_clauses.append(
+            "(" + " OR ".join(f"({f} >= '{lo}' AND {f} <= '{hi}')" for f in date_fields) + ")"
+        )
+    if due_before_dt is not None:
+        hi = (due_before_dt + timedelta(days=1)).isoformat()
+        due_clauses.append("(" + " OR ".join(f"{f} <= '{hi}'" for f in date_fields) + ")")
+    if due_after_dt is not None:
+        lo = (due_after_dt - timedelta(days=1)).isoformat()
+        due_clauses.append("(" + " OR ".join(f"{f} >= '{lo}'" for f in date_fields) + ")")
+
+    def _run_wiql(clauses: List[str]) -> List[int]:
+        tp_param = "timePrecision=true&" if uses_time_precision else ""
+        wiql_url = f"{project_api_url(project)}/wit/wiql?{tp_param}api-version={API_VERSION}"
+        wiql_body = {
+            "query": (
+                "SELECT [System.Id] FROM WorkItems "
+                "WHERE " + " AND ".join(clauses) + " "
+                "ORDER BY [Microsoft.VSTS.Common.StackRank] ASC, [System.Id] ASC"
+            )
+        }
+        resp = client.post(wiql_url, headers=auth_headers(), json=wiql_body)
+        if not resp.is_success:
+            raise_for_ado_status(resp, f"fetch_project_items({project})")
+        return [int(w["id"]) for w in resp.json().get("workItems", [])]
+
+    try:
+        matched_ids = _run_wiql(base_clauses + due_clauses)
+    except ADOError as exc:
+        err_msg = str(exc)
+        if due_clauses and "HTTP 400" in err_msg and (
+            "TF51005" in err_msg or "does not exist" in err_msg or "Cannot find field" in err_msg
+        ):
+            logger.debug("Falling back to client-side due date filter for project '%s': %s", project, exc)
+            matched_ids = _run_wiql(base_clauses)
+        else:
+            raise
+
+    if not matched_ids:
+        return []
+
+    need_desc = include_descriptions or bool(norm_query and search_descriptions)
+    items = fetch_work_items_by_ids(
+        client,
+        project,
+        matched_ids,
+        include_descriptions=need_desc,
+        comment_counts_out=comment_counts_out,
+    )
+
+    filtered = filter_hydrated_items(
+        items,
+        include_done=effective_include_done,
+        states=norm_states or None,
+        work_item_types=norm_types or None,
+        tags=norm_tags or None,
+        tag_match=norm_tag_match,
+        iteration_path=resolved_iter_path,
+        iteration_leaf=raw_iter_leaf,
+        query=norm_query,
+        search_descriptions=search_descriptions,
+        due_on=due_on_dt,
+        due_before=due_before_dt,
+        due_after=due_after_dt,
+        changed_since=changed_since_dt,
+        closed_since=closed_since_dt,
+        closed_until=closed_until_dt,
+    )
+
+    if need_desc and not include_descriptions:
+        for it in filtered:
+            it.pop("description", None)
+            it.pop("description_format", None)
+            it.pop("acceptance_criteria", None)
+
+    return filtered
+
+
+def filter_hydrated_items(
+    items: Sequence[Dict[str, Any]],
+    *,
+    include_done: bool = True,
+    states: Optional[Sequence[str]] = None,
+    work_item_types: Optional[Sequence[str]] = None,
+    tags: Optional[Sequence[str]] = None,
+    tag_match: str = "any",
+    iteration_path: Optional[str] = None,
+    iteration_leaf: Optional[str] = None,
+    query: Optional[str] = None,
+    search_descriptions: bool = False,
+    due_on: Optional[date] = None,
+    due_before: Optional[date] = None,
+    due_after: Optional[date] = None,
+    changed_since: Optional[datetime] = None,
+    closed_since: Optional[datetime] = None,
+    closed_until: Optional[datetime] = None,
+) -> List[Dict[str, Any]]:
+    """Exact Python-side post-filtering on hydrated work items (timezone-accurate & mock-safe)."""
+    states_lower = {s.lower() for s in states} if states else None
+    types_lower = {t.lower() for t in work_item_types} if work_item_types else None
+    tags_lower = [t.lower() for t in tags] if tags else None
+    iter_path_lower = iteration_path.lower() if iteration_path else None
+    iter_leaf_lower = iteration_leaf.lower() if iteration_leaf else None
+    query_lower = query.lower() if query else None
+
+    out: List[Dict[str, Any]] = []
+    for it in items:
+        st = (it.get("state") or "").strip()
+        if states_lower is not None:
+            if st.lower() not in states_lower:
+                continue
+        elif not include_done and is_closed_state(st):
+            continue
+
+        if types_lower is not None:
+            if (it.get("type") or "").strip().lower() not in types_lower:
+                continue
+
+        if tags_lower is not None:
+            item_tags = {t.lower() for t in (it.get("tags") or [])}
+            if tag_match == "all":
+                if not all(t in item_tags for t in tags_lower):
+                    continue
+            else:
+                if not any(t in item_tags for t in tags_lower):
+                    continue
+
+        if iter_path_lower is not None:
+            it_iter = (it.get("iteration_path") or "").strip().lower()
+            if it_iter != iter_path_lower:
+                continue
+        elif iter_leaf_lower is not None:
+            it_iter = (it.get("iteration_path") or "").strip().lower()
+            if it_iter != iter_leaf_lower and not it_iter.endswith("\\" + iter_leaf_lower):
+                continue
+
+        if query_lower is not None:
+            title_match = query_lower in (it.get("title") or "").lower()
+            desc_match = bool(search_descriptions and query_lower in (it.get("description") or "").lower())
+            if not (title_match or desc_match):
+                continue
+
+        if due_on is not None or due_before is not None or due_after is not None:
+            it_due = parse_ado_date(it.get("due_date"))
+            if it_due is None:
+                continue
+            if due_on is not None and it_due != due_on:
+                continue
+            if due_before is not None and it_due > due_before:
+                continue
+            if due_after is not None and it_due < due_after:
+                continue
+
+        if changed_since is not None:
+            ch_dt = parse_ado_datetime(it.get("changed_date"))
+            if ch_dt is None or ch_dt < changed_since:
+                continue
+
+        if closed_since is not None or closed_until is not None:
+            cl_dt = parse_ado_datetime(it.get("closed_date"))
+            if cl_dt is None and is_closed_state(st):
+                cl_dt = parse_ado_datetime(it.get("changed_date"))
+            if cl_dt is None:
+                continue
+            if closed_since is not None and cl_dt < closed_since:
+                continue
+            if closed_until is not None and cl_dt > closed_until:
+                continue
+
+        out.append(it)
+    return out
+
+
 def fetch_project_items(
     client: httpx.Client,
     project: str,
@@ -292,36 +988,88 @@ def fetch_project_items(
     include_descriptions: bool = False,
 ) -> List[Dict[str, Any]]:
     """Queries work items in a project via WIQL and hydrates fields + relations."""
+    return query_project_items(
+        client,
+        project,
+        include_done=include_done,
+        include_descriptions=include_descriptions,
+    )
+
+
+def fetch_open_task_hours(client: httpx.Client, project: str) -> List[Dict[str, Any]]:
+    """
+    Lightweight fetch of open Tasks requesting only IterationPath, RemainingWork, and State
+    (no relations or descriptions) for fast weekly capacity summaries.
+    """
     wiql_url = f"{project_api_url(project)}/wit/wiql?api-version={API_VERSION}"
-    state_clause = "" if include_done else "AND [System.State] NOT IN ('Closed', 'Removed', 'Done') "
-    query = {
+    wiql_body = {
         "query": (
             "SELECT [System.Id] FROM WorkItems "
             "WHERE [System.TeamProject] = @project "
-            f"{state_clause}"
-            "ORDER BY [Microsoft.VSTS.Common.StackRank] ASC, [System.Id] ASC"
+            "AND [System.WorkItemType] = 'Task' "
+            "AND [System.State] NOT IN ('Closed', 'Removed', 'Done')"
         )
     }
-    resp = client.post(wiql_url, headers=auth_headers(), json=query)
-    raise_for_ado_status(resp, f"fetch_project_items({project})")
-    work_items_ref = resp.json().get("workItems", [])
-    if not work_items_ref:
+    resp = client.post(wiql_url, headers=auth_headers(), json=wiql_body)
+    raise_for_ado_status(resp, f"fetch_open_task_hours({project})")
+    ids = [int(w["id"]) for w in resp.json().get("workItems", [])]
+    if not ids:
         return []
 
-    ids = [str(w["id"]) for w in work_items_ref]
-    hydrated: List[Dict[str, Any]] = []
-
-    for i in range(0, len(ids), 200):
-        chunk = ",".join(ids[i : i + 200])
-        items_url = (
-            f"{project_api_url(project)}/wit/workitems"
-            f"?ids={chunk}&$expand=relations&api-version={API_VERSION}"
+    raw_items = fetch_work_items_by_ids(
+        client,
+        project,
+        ids,
+        fields=(
+            "System.WorkItemType",
+            "System.State",
+            "System.IterationPath",
+            "Microsoft.VSTS.Scheduling.RemainingWork",
+        ),
+    )
+    tasks: List[Dict[str, Any]] = []
+    for raw in raw_items:
+        f = raw.get("fields") or {}
+        wi_type = f.get("System.WorkItemType")
+        if wi_type and wi_type != "Task":
+            continue
+        if is_closed_state(f.get("System.State")):
+            continue
+        tasks.append(
+            {
+                "id": raw["id"],
+                "iteration_path": f.get("System.IterationPath"),
+                "remaining_work": float(f.get("Microsoft.VSTS.Scheduling.RemainingWork") or 0.0),
+            }
         )
-        r = client.get(items_url, headers=auth_headers())
-        raise_for_ado_status(r, f"hydrate_work_items({project})")
-        for raw in r.json().get("value", []):
-            hydrated.append(hydrate_work_item(raw, project, include_description=include_descriptions))
-    return hydrated
+    return tasks
+
+
+def fetch_children_items(
+    client: httpx.Client,
+    project: str,
+    parent_id: int,
+    *,
+    include_descriptions: bool = False,
+    comment_counts_out: Optional[Dict[int, int]] = None,
+) -> List[Dict[str, Any]]:
+    """Fast-path fetch of direct children of a parent work item via its Hierarchy-Forward relations."""
+    raw_parent = fetch_raw_work_item(client, project, parent_id)
+    child_ids: List[int] = []
+    for rel in raw_parent.get("relations") or []:
+        if rel.get("rel") == HIERARCHY_CHILD_REL:
+            cid = extract_id_from_url(rel.get("url", ""))
+            if cid:
+                child_ids.append(cid)
+    if not child_ids:
+        return []
+    return fetch_work_items_by_ids(
+        client,
+        project,
+        child_ids,
+        include_descriptions=include_descriptions,
+        comment_counts_out=comment_counts_out,
+    )
 
 
 def fetch_raw_work_item(client: httpx.Client, project: str, work_item_id: int) -> Dict[str, Any]:
@@ -346,6 +1094,54 @@ def fetch_work_item_comments(client: httpx.Client, project: str, work_item_id: i
             }
         )
     return comments
+
+
+def fetch_comments_batch(
+    client: httpx.Client,
+    project: str,
+    work_item_ids: Sequence[int],
+    *,
+    comment_counts: Optional[Dict[int, int]] = None,
+    max_workers: int = 8,
+) -> Dict[int, Tuple[List[Dict[str, Any]], Optional[str]]]:
+    """
+    Fetches comments for multiple work items in a project, skipping items known to have
+    System.CommentCount == 0 and executing remaining requests concurrently while preserving
+    multi-tenant ContextVar isolation across worker threads.
+    """
+    results: Dict[int, Tuple[List[Dict[str, Any]], Optional[str]]] = {}
+    to_fetch: List[int] = []
+    for wid in dict.fromkeys(int(i) for i in work_item_ids):
+        if comment_counts is not None and comment_counts.get(wid) == 0:
+            results[wid] = ([], None)
+        else:
+            to_fetch.append(wid)
+
+    if not to_fetch:
+        return results
+
+    def _fetch_one(wid: int) -> Tuple[int, List[Dict[str, Any]], Optional[str]]:
+        try:
+            return wid, fetch_work_item_comments(client, project, wid), None
+        except ADOError as exc:
+            return wid, [], str(exc)
+
+    worker_count = min(max_workers, len(to_fetch))
+    if worker_count <= 1:
+        for wid in to_fetch:
+            _, cmts, err = _fetch_one(wid)
+            results[wid] = (cmts, err)
+        return results
+
+    with ThreadPoolExecutor(max_workers=worker_count) as pool:
+        futures = [
+            pool.submit(contextvars.copy_context().run, _fetch_one, wid)
+            for wid in to_fetch
+        ]
+        for fut in futures:
+            wid, cmts, err = fut.result()
+            results[wid] = (cmts, err)
+    return results
 
 
 def get_completed_state_for_type(client: httpx.Client, project: str, work_item_type: str) -> str:
@@ -598,6 +1394,7 @@ def build_field_patches(
     work_item_type: Optional[str] = None,
     *,
     is_create: bool = False,
+    remap_due_date: bool = True,
 ) -> List[Dict[str, Any]]:
     """Converts normalized high-level field names to Azure DevOps JSON Patch operations."""
     clear_remaining = bool(fields.get("clear_remaining_work"))
@@ -655,7 +1452,7 @@ def build_field_patches(
     # In ADO Agile templates: Task/User Story use FinishDate, Feature/Epic use TargetDate, Issue uses DueDate.
     # Resolve `due_date` to the native scheduling date field for that type unless explicit finish_date/target_date is given.
     resolved_dates = dict(fields)
-    if resolved_dates.get("due_date") is not None and work_item_type:
+    if remap_due_date and resolved_dates.get("due_date") is not None and work_item_type:
         if work_item_type in ("Task", "User Story") and resolved_dates.get("finish_date") is None:
             resolved_dates["finish_date"] = resolved_dates.pop("due_date")
         elif work_item_type in ("Feature", "Epic") and resolved_dates.get("target_date") is None:
@@ -785,7 +1582,8 @@ def patch_work_item(
         or add_successor_ids
         or remove_successor_ids
     )
-    needs_type_lookup = bool(fields.get("due_date") is not None and not work_item_type)
+    clearing_due_date = fields.get("due_date") is not None and str(fields.get("due_date")).strip() == ""
+    needs_type_lookup = bool((fields.get("due_date") is not None and not work_item_type) or clearing_due_date)
 
     raw: Optional[Dict[str, Any]] = None
     if needs_relation_inspection or needs_type_lookup:
@@ -793,7 +1591,29 @@ def patch_work_item(
         if not work_item_type:
             work_item_type = (raw.get("fields") or {}).get("System.WorkItemType")
 
-    patch_doc = build_field_patches(fields, work_item_type=work_item_type)
+    explicit_due_clear = False
+    if clearing_due_date and raw is not None:
+        raw_fields = raw.get("fields") or {}
+        populated_keys: List[str] = []
+        if raw_fields.get("Microsoft.VSTS.Scheduling.DueDate"):
+            populated_keys.append("due_date")
+        if raw_fields.get("Microsoft.VSTS.Scheduling.FinishDate") and fields.get("finish_date") is None:
+            populated_keys.append("finish_date")
+        if (
+            work_item_type in ("Feature", "Epic")
+            and raw_fields.get("Microsoft.VSTS.Scheduling.TargetDate")
+            and fields.get("target_date") is None
+        ):
+            populated_keys.append("target_date")
+        if populated_keys:
+            fields.pop("due_date", None)
+            for dk in populated_keys:
+                fields[dk] = ""
+            explicit_due_clear = True
+
+    patch_doc = build_field_patches(
+        fields, work_item_type=work_item_type, remap_due_date=not explicit_due_clear
+    )
 
     if needs_relation_inspection and raw is not None:
         existing_rels = raw.get("relations") or []

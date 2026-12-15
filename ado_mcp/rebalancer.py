@@ -733,7 +733,7 @@ def preview_rebalance(
             global_week_hours[week_key] += hrs
 
             # Check deadline risk (including undated iterations)
-            deadline_str = task.get("due_date") or task.get("finish_date") or task.get("target_date")
+            deadline_str = task.get("due_date") or task.get("target_date")
             deadline_dt = parse_ado_date(deadline_str) if deadline_str else None
             if deadline_dt:
                 slot_finish = slot.get("finish_date")
