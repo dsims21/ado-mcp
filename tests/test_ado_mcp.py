@@ -2322,12 +2322,27 @@ def test_compact_json_null_dropping_field_projection_and_optional_deadlines(
     assert "project" not in w1
     assert "area_path" not in w1  # omitted because area_path == project
     assert "assigned_to" not in w1  # null dropped
+    assert "stack_rank" not in w1  # omitted from the default board read
     assert "children_ids" not in w1  # empty list dropped
     assert "finish_date" not in w1
     assert "deadline" not in w1
     assert w1["due_date"] == "2026-12-18"
     assert "remaining_work" not in w2  # zero work hours dropped on non-Task Feature
     assert w2["due_date"] == "2026-12-30"
+    assert board["projects"]["Life"]["iteration_hour_totals"]["Life\\Iteration 2"] == 1.0
+
+    filtered_hours = json.loads(
+        ado_get_board_state(["Life"], tags=["workout"], timezone="UTC")
+    )
+    filtered_life = filtered_hours["projects"]["Life"]
+    assert "iteration_hour_totals" not in filtered_life
+    assert filtered_life["matching_remaining_hours"]["Life\\Iteration 2"] == 1.0
+
+    iteration_only = json.loads(
+        ado_get_board_state(["Life"], iteration="Iteration 2", timezone="UTC")
+    )
+    assert "iteration_hour_totals" in iteration_only["projects"]["Life"]
+    assert "matching_remaining_hours" not in iteration_only["projects"]["Life"]
 
     # 2. include_deadlines=True includes sorted upcoming_deadlines using unified due_date
     board_dl = json.loads(ado_get_board_state(["Life"], include_deadlines=True, timezone="UTC"))
@@ -2801,6 +2816,104 @@ def test_search_work_items_query_tags_and_parent_fast_path(
     )
     assert wiql_calls == 1
     assert [i["id"] for i in res_parent["items"]] == [500]
+
+
+def test_board_default_omits_repeated_fields_until_requested(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Full board rows drop rank, created, changed, and assignee unless fields asks for them."""
+    item = _make_rich_raw_item(7, "Owned task", stack_rank=42.0, tags="health", remaining=2.5)
+    item["fields"]["System.CreatedDate"] = "2026-12-01T10:00:00Z"
+    item["fields"]["System.ChangedDate"] = "2026-12-02T10:00:00Z"
+    item["fields"]["System.AssignedTo"] = {
+        "displayName": "Ada Lovelace",
+        "uniqueName": "ada@example.com",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "POST" and "/wit/wiql" in url:
+            return httpx.Response(200, json={"workItems": [{"id": 7}]})
+        if request.method == "GET" and "/wit/workitems?" in url:
+            return httpx.Response(200, json={"value": [item]})
+        return httpx.Response(404)
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        "ado_mcp.server.httpx.Client",
+        lambda *a, **kw: orig_client(transport=httpx.MockTransport(handler)),
+    )
+
+    board = json.loads(ado_get_board_state(["Life"], include_iterations=False))
+    row = board["projects"]["Life"]["work_items"][0]
+    assert row["id"] == 7
+    for key in ("stack_rank", "created_date", "changed_date", "assigned_to"):
+        assert key not in row
+    assert board["projects"]["Life"]["iteration_hour_totals"]["Life\\Iteration 2"] == 2.5
+
+    selected = json.loads(
+        ado_get_board_state(
+            ["Life"],
+            include_iterations=False,
+            fields=["id", "stack_rank", "created_date", "changed_date", "assigned_to"],
+        )
+    )
+    chosen = selected["projects"]["Life"]["work_items"][0]
+    assert chosen["stack_rank"] == 42.0
+    assert chosen["created_date"] == "2026-12-01T10:00:00Z"
+    assert chosen["changed_date"] == "2026-12-02T10:00:00Z"
+    assert chosen["assigned_to"] == "Ada Lovelace <ada@example.com>"
+
+
+def test_search_results_and_children_sort_by_stack_rank(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Search rows and parent child lists come back stack-rank then id, ignoring fetch order."""
+    low = _make_rich_raw_item(10, "Later", stack_rank=300.0)
+    mid = _make_rich_raw_item(20, "Middle", stack_rank=200.0)
+    first = _make_rich_raw_item(30, "First", stack_rank=50.0)
+    pool = {10: low, 20: mid, 30: first}
+    parent = _make_rich_raw_item(
+        1,
+        "Parent",
+        wi_type="Feature",
+        remaining=0.0,
+        relations=[
+            {"rel": HIERARCHY_CHILD_REL, "url": "https://dev.azure.com/testorg/Life/_apis/wit/workItems/20"},
+            {"rel": HIERARCHY_CHILD_REL, "url": "https://dev.azure.com/testorg/Life/_apis/wit/workItems/10"},
+            {"rel": HIERARCHY_CHILD_REL, "url": "https://dev.azure.com/testorg/Life/_apis/wit/workItems/30"},
+        ],
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "POST" and "/wit/wiql" in url:
+            return httpx.Response(
+                200, json={"workItems": [{"id": 20}, {"id": 10}, {"id": 30}]}
+            )
+        if request.method == "GET" and "/wit/workitems/1?" in url:
+            return httpx.Response(200, json=parent)
+        if request.method == "GET" and "/wit/workitems?" in url:
+            ids_str = url.split("ids=")[1].split("&")[0]
+            wanted = [int(x) for x in ids_str.split(",")]
+            # Reverse the batch payload so a correct result cannot come from request order.
+            return httpx.Response(
+                200, json={"value": [pool[i] for i in reversed(wanted) if i in pool]}
+            )
+        return httpx.Response(404)
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        "ado_mcp.server.httpx.Client",
+        lambda *a, **kw: orig_client(transport=httpx.MockTransport(handler)),
+    )
+
+    searched = json.loads(ado_search_work_items(["Life"]))
+    # stack ranks: 30=50, 20=200, 10=300
+    assert [i["id"] for i in searched["items"]] == [30, 20, 10]
+
+    children = json.loads(ado_search_work_items(["Life"], parent_id=1))
+    assert [i["id"] for i in children["items"]] == [30, 20, 10]
 
 
 def test_get_closed_items_with_comments_skip_zero_and_tenant_context(

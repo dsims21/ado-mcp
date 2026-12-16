@@ -61,6 +61,14 @@ VALID_ITEM_FIELDS = frozenset(
     }
 )
 
+# Present on a full hydrate, but noisy when repeated on every board row.
+BOARD_DEFAULT_OMITTED_FIELDS: Tuple[str, ...] = (
+    "stack_rank",
+    "created_date",
+    "changed_date",
+    "assigned_to",
+)
+
 DEFAULT_SEARCH_FIELDS: Tuple[str, ...] = (
     "id",
     "project",

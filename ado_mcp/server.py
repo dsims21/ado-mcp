@@ -26,6 +26,7 @@ from starlette.types import ASGIApp
 from ado_mcp import __version__
 from ado_mcp.ado_client import (
     ADOError,
+    BOARD_DEFAULT_OMITTED_FIELDS,
     DEFAULT_CLOSED_FIELDS,
     DEFAULT_SEARCH_FIELDS,
     _resolve_iteration_filter,
@@ -104,6 +105,39 @@ def _fields_require_description(fields: Optional[Sequence[str]]) -> bool:
     return any(f in ("description", "description_format", "acceptance_criteria") for f in fields)
 
 
+def _board_hours_are_subset(
+    *,
+    states: Optional[Sequence[str]],
+    work_item_types: Optional[Sequence[str]],
+    tags: Optional[Sequence[str]],
+    due_on: Optional[str],
+    due_before: Optional[str],
+    due_after: Optional[str],
+    changed_since: Optional[str],
+    closed_since: Optional[str],
+) -> bool:
+    """True when the returned rows are a subset of the iteration's open tasks."""
+    return bool(
+        states
+        or work_item_types
+        or tags
+        or due_on
+        or due_before
+        or due_after
+        or changed_since
+        or closed_since
+    )
+
+
+def _stack_rank_sort_key(item: Dict[str, Any]) -> tuple[float, int]:
+    raw = item.get("stack_rank")
+    try:
+        rank = float(raw) if raw is not None else 1_000_000.0
+    except (TypeError, ValueError):
+        rank = 1_000_000.0
+    return (rank, int(item["id"]))
+
+
 @mcp.tool()
 def ado_list_projects() -> str:
     """
@@ -159,10 +193,10 @@ def ado_get_board_state(
         due_after: Optional lower due date bound (inclusive: due_date >= date).
         changed_since: Optional lower bound on System.ChangedDate (YYYY-MM-DD, ISO timestamp, "today", "yesterday", "7d", etc.).
         closed_since: Optional lower bound on ClosedDate (YYYY-MM-DD, ISO timestamp, "today", "yesterday", "7d", etc.).
-        fields: Optional list of item fields to return (e.g., ["id", "title", "state", "due_date", "tags"]).
+        fields: Optional list of item fields to return (e.g., ["id", "title", "state", "due_date", "tags"]). When omitted, the full item is returned except stack_rank, created_date, changed_date, and assigned_to.
         drop_nulls: If True (default), omits null, empty list/string, default area_path, and zero non-Task hour fields.
         include_deadlines: If True, includes top-level sorted `upcoming_deadlines` list. Defaults to False to avoid duplicating item data.
-        include_iterations: If True (default), includes `current_iteration` and `available_iterations` per project.
+        include_iterations: If True (default), includes `current_iteration`, `available_iterations`, and hour totals per project. Unfiltered reads label those hours `iteration_hour_totals`. Reads narrowed by state, type, tags, due date, or changed/closed bounds label them `matching_remaining_hours` instead.
         timezone: Optional IANA timezone name (e.g., "America/Los_Angeles") for today's date, iteration timeframes, and date/timestamp filters.
     """
     try:
@@ -252,10 +286,24 @@ def ado_get_board_state(
                     proj_entry["available_iterations"] = iterations_detail
 
                 if iteration_hours or include_iterations:
-                    proj_entry["iteration_hour_totals"] = {
+                    hours_key = (
+                        "matching_remaining_hours"
+                        if _board_hours_are_subset(
+                            states=states,
+                            work_item_types=work_item_types,
+                            tags=tags,
+                            due_on=due_on,
+                            due_before=due_before,
+                            due_after=due_after,
+                            changed_since=changed_since,
+                            closed_since=closed_since,
+                        )
+                        else "iteration_hour_totals"
+                    )
+                    proj_entry[hours_key] = {
                         k: round(v, 2) for k, v in iteration_hours.items()
                     }
-                proj_entry["work_items"] = [
+                work_items = [
                     shape_work_item(
                         it,
                         fields=validated_fields,
@@ -264,6 +312,11 @@ def ado_get_board_state(
                     )
                     for it in items
                 ]
+                if validated_fields is None:
+                    for shaped in work_items:
+                        for omitted in BOARD_DEFAULT_OMITTED_FIELDS:
+                            shaped.pop(omitted, None)
+                proj_entry["work_items"] = work_items
                 output["projects"][proj] = proj_entry
 
             if include_deadlines:
@@ -571,7 +624,7 @@ def ado_search_work_items(
         search_descriptions: If True, also matches `query` against System.Description.
         include_descriptions: If True, returns description and description_format on matched items.
         fields: Optional explicit list of fields to return. Defaults to compact summary fields.
-        limit: Maximum items returned (default 50). Response reports `total_matches`, `returned`, and `truncated`.
+        limit: Maximum items returned (default 50). Matches are ordered by stack rank, then id, before the limit is applied. Response reports `total_matches`, `returned`, and `truncated`.
         timezone: Optional IANA timezone name.
     """
     try:
@@ -692,6 +745,7 @@ def ado_search_work_items(
                     )
                     matches.extend(items)
 
+        matches.sort(key=_stack_rank_sort_key)
         total = len(matches)
         page = [
             shape_work_item(it, fields=selected_fields, drop_nulls=True)
