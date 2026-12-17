@@ -6,6 +6,7 @@ import base64
 import json
 import os
 import stat
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -29,21 +30,28 @@ from ado_mcp.ado_client import (
     get_completed_state_for_type,
     get_iteration_nodes,
     hydrate_work_item,
+    auth_headers,
     list_projects,
     normalize_field_format,
     patch_work_item,
     shape_work_item,
     subscribe_team_to_iteration,
 )
+import jwt
+from cryptography.hazmat.primitives.asymmetric import rsa
+from jwt.algorithms import RSAAlgorithm
+
 from ado_mcp.auth import parse_auth_tokens
 from ado_mcp.context import (
     RequestADOContext,
     compute_tenant_fingerprint,
     reset_request_context,
+    resolve_tenant_fingerprint,
     resolve_today,
     set_request_context,
     validate_org_name,
 )
+from ado_mcp.entra import EntraTokenError, EntraTokenVerifier
 from ado_mcp.rebalancer import PlanStore, commit_update_set, preview_rebalance
 from ado_mcp.server import (
     ado_add_comment,
@@ -531,6 +539,8 @@ def test_http_app_fail_closed_without_token(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.delenv("MCP_AUTH_TOKENS", raising=False)
     monkeypatch.delenv("MCP_REQUIRE_SERVER_TOKEN", raising=False)
     monkeypatch.delenv("MCP_ALLOW_UNAUTHENTICATED", raising=False)
+    monkeypatch.delenv("ADO_TOKEN_MODE", raising=False)
+    monkeypatch.delenv("ADO_ENTRA_TENANTS", raising=False)
     with pytest.raises(RuntimeError, match="MCP_AUTH_TOKENS"):
         create_http_app()
 
@@ -827,6 +837,279 @@ def test_pat_only_mode_without_server_token(monkeypatch: pytest.MonkeyPatch) -> 
         )
         assert r_ok.status_code == 200
         assert "Direct-org-gamma-direct-pat-999" in r_ok.text
+
+
+_ENTRA_TENANT = "11111111-1111-1111-1111-111111111111"
+_ENTRA_OTHER_TENANT = "33333333-3333-3333-3333-333333333333"
+_ENTRA_OID = "22222222-2222-2222-2222-222222222222"
+_ADO_AUDIENCE = "499b84ac-1321-427f-aa17-267ca6975798"
+
+
+def _rsa_material(kid: str = "test-key") -> tuple[Any, dict[str, Any]]:
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    jwk = json.loads(RSAAlgorithm.to_jwk(private_key.public_key()))
+    jwk.update({"kid": kid, "use": "sig", "alg": "RS256"})
+    return private_key, {"keys": [jwk]}
+
+
+def _entra_token(
+    private_key: Any,
+    *,
+    tenant: str = _ENTRA_TENANT,
+    audience: str = _ADO_AUDIENCE,
+    oid: str = _ENTRA_OID,
+    exp: int | None = None,
+    issuer: str | None = None,
+    kid: str = "test-key",
+) -> str:
+    now = int(time.time())
+    payload = {
+        "iss": issuer or f"https://login.microsoftonline.com/{tenant.lower()}/v2.0",
+        "aud": audience,
+        "exp": now + 600 if exp is None else exp,
+        "nbf": now - 30,
+        "iat": now,
+        "tid": tenant,
+        "oid": oid,
+        "sub": "pairwise-subject",
+    }
+    return jwt.encode(payload, private_key, algorithm="RS256", headers={"kid": kid})
+
+
+def _unsigned_jwt() -> str:
+    def segment(value: dict[str, Any]) -> str:
+        raw = json.dumps(value, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+    return segment({"alg": "none", "typ": "JWT", "kid": "test-key"}) + "." + segment({"tid": _ENTRA_TENANT}) + "."
+
+
+def test_entra_verifier_accepts_local_key_and_rejects_bad_tokens() -> None:
+    private_key, jwks = _rsa_material()
+    fetches: list[str] = []
+
+    def fetcher(tenant: str) -> dict[str, Any]:
+        fetches.append(tenant)
+        return jwks
+
+    verifier = EntraTokenVerifier([_ENTRA_TENANT.upper()], jwks_fetcher=fetcher)
+    token = _entra_token(private_key)
+    claims = verifier.verify(token)
+    assert claims.tid == _ENTRA_TENANT
+    assert claims.subject == _ENTRA_OID
+    assert fetches == [_ENTRA_TENANT]
+
+    uri_token = _entra_token(private_key, audience="https://app.vssps.visualstudio.com")
+    assert verifier.verify(uri_token).subject == _ENTRA_OID
+    assert fetches == [_ENTRA_TENANT]  # JWKS cache hit
+
+    other_private, _ = _rsa_material()
+    with pytest.raises(EntraTokenError):
+        verifier.verify(_entra_token(other_private))
+    with pytest.raises(EntraTokenError):
+        verifier.verify(_entra_token(private_key, exp=int(time.time()) - 120))
+    with pytest.raises(EntraTokenError):
+        verifier.verify(_entra_token(private_key, audience="https://graph.microsoft.com"))
+    with pytest.raises(EntraTokenError):
+        verifier.verify(
+            _entra_token(
+                private_key,
+                issuer=f"https://login.microsoftonline.com/{_ENTRA_OTHER_TENANT}/v2.0",
+            )
+        )
+    with pytest.raises(EntraTokenError):
+        verifier.verify(_unsigned_jwt())
+
+    def forbidden_fetcher(tenant: str) -> dict[str, Any]:
+        raise AssertionError(f"should not fetch JWKS for {tenant}")
+
+    blocked = EntraTokenVerifier([_ENTRA_TENANT], jwks_fetcher=forbidden_fetcher)
+    with pytest.raises(EntraTokenError):
+        blocked.verify(_entra_token(private_key, tenant=_ENTRA_OTHER_TENANT))
+
+    unknown_kid_fetches = {"count": 0}
+
+    def counting_fetcher(tenant: str) -> dict[str, Any]:
+        unknown_kid_fetches["count"] += 1
+        return jwks
+
+    refreshing = EntraTokenVerifier([_ENTRA_TENANT], jwks_fetcher=counting_fetcher)
+    refreshing.verify(token)
+    with pytest.raises(EntraTokenError):
+        refreshing.verify(_entra_token(private_key, kid="rotated-key"))
+    assert unknown_kid_fetches["count"] == 2
+
+
+def test_auth_headers_use_basic_for_pat_and_bearer_for_entra() -> None:
+    pat_token = set_request_context(RequestADOContext(org="contoso", pat="pat-value"))
+    try:
+        basic = auth_headers()
+    finally:
+        reset_request_context(pat_token)
+    assert _decode_basic_pat(basic["Authorization"]) == "pat-value"
+
+    bearer_token = set_request_context(
+        RequestADOContext(org="contoso", pat="entra-access-token", credential_scheme="bearer", tenant_key="tid:oid")
+    )
+    try:
+        forwarded = auth_headers()
+        first = resolve_tenant_fingerprint()
+        rotated = set_request_context(
+            RequestADOContext(
+                org="contoso",
+                pat="refreshed-access-token",
+                credential_scheme="bearer",
+                tenant_key="tid:oid",
+            )
+        )
+        try:
+            second = resolve_tenant_fingerprint()
+        finally:
+            reset_request_context(rotated)
+    finally:
+        reset_request_context(bearer_token)
+
+    assert forwarded["Authorization"] == "Bearer entra-access-token"
+    assert first == second
+    assert first != compute_tenant_fingerprint("contoso", "entra-access-token")
+
+
+def test_http_entra_mode_forwards_bearer_and_keeps_invite_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ADO_ORG", raising=False)
+    monkeypatch.delenv("ADO_PAT", raising=False)
+
+    private_key, jwks = _rsa_material()
+    verifier = EntraTokenVerifier([_ENTRA_TENANT], jwks_fetcher=lambda _tenant: jwks)
+    seen: list[tuple[str, str]] = []
+
+    def ado_handler(request: httpx.Request) -> httpx.Response:
+        org = str(request.url).split("https://dev.azure.com/")[1].split("/")[0]
+        seen.append((org, request.headers["Authorization"]))
+        return httpx.Response(200, json={"value": [{"id": "1", "name": f"Proj-{org}"}]})
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        "ado_mcp.server.httpx.Client",
+        lambda *a, **kw: orig_client(transport=httpx.MockTransport(ado_handler)),
+    )
+
+    app = create_http_app(
+        auth_tokens=["owner:invite-token"],
+        allowed_hosts=["mcp.example.com", "testserver"],
+        allowed_origins=["https://claude.ai"],
+        entra_verifier=verifier,
+    )
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "ado_list_projects", "arguments": {}},
+    }
+    accept = {"Accept": "application/json, text/event-stream"}
+    access_token = _entra_token(private_key)
+
+    with TestClient(app, base_url="http://mcp.example.com") as client:
+        claude = client.post(
+            "/orgs/contoso/mcp",
+            json=payload,
+            headers={"Authorization": "Bearer invite-token", "X-API-Key": "pat-claude", **accept},
+        )
+        assert claude.status_code == 200
+        assert "Proj-contoso" in claude.text
+        assert _decode_basic_pat(seen[-1][1]) == "pat-claude"
+
+        gemini = client.post(
+            "/orgs/contoso/mcp",
+            json=payload,
+            headers={"Authorization": f"Bearer {access_token}", **accept},
+        )
+        assert gemini.status_code == 200
+        assert "Proj-contoso" in gemini.text
+        assert seen[-1] == ("contoso", f"Bearer {access_token}")
+
+        calls_before = len(seen)
+        ignored_header = client.post(
+            "/mcp",
+            json=payload,
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "X-ADO-Org": "somewhere-else",
+                **accept,
+            },
+        )
+        assert ignored_header.status_code == 200
+        assert "pass via URL /orgs/<org>/mcp" in ignored_header.text
+        assert len(seen) == calls_before
+
+        for bad in (
+            _entra_token(private_key, exp=int(time.time()) - 120),
+            _entra_token(private_key, tenant=_ENTRA_OTHER_TENANT),
+            _unsigned_jwt(),
+            _entra_token(_rsa_material()[0]),
+        ):
+            rejected = client.post(
+                "/orgs/contoso/mcp",
+                json=payload,
+                headers={"Authorization": f"Bearer {bad}", **accept},
+            )
+            assert rejected.status_code == 401
+        assert len(seen) == calls_before
+
+
+def test_entra_mode_requires_a_tenant_allowlist() -> None:
+    with pytest.raises(RuntimeError, match="ADO_ENTRA_TENANTS"):
+        create_http_app(auth_token="invite-token", entra_mode=True, entra_tenants=[])
+    with pytest.raises(RuntimeError, match="Invalid Entra tenant ID"):
+        create_http_app(auth_token="invite-token", entra_mode=True, entra_tenants=["not-a-guid"])
+
+
+def test_pat_only_mode_still_treats_non_jwt_bearer_as_pat(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ADO_ORG", raising=False)
+    monkeypatch.delenv("ADO_PAT", raising=False)
+    private_key, jwks = _rsa_material()
+
+    def ado_handler(request: httpx.Request) -> httpx.Response:
+        pat = _decode_basic_pat(request.headers["Authorization"])
+        return httpx.Response(200, json={"value": [{"id": "1", "name": f"Direct-{pat}"}]})
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        "ado_mcp.server.httpx.Client",
+        lambda *a, **kw: orig_client(transport=httpx.MockTransport(ado_handler)),
+    )
+    app = create_http_app(
+        require_server_token=False,
+        allowed_hosts=["mcp.example.com", "testserver"],
+        allowed_origins=["https://claude.ai"],
+        entra_verifier=EntraTokenVerifier([_ENTRA_TENANT], jwks_fetcher=lambda _tenant: jwks),
+    )
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "ado_list_projects", "arguments": {}},
+    }
+    with TestClient(app, base_url="http://mcp.example.com") as client:
+        ok = client.post(
+            "/orgs/org-gamma/mcp",
+            json=payload,
+            headers={
+                "Authorization": "Bearer direct-pat-999",
+                "Accept": "application/json, text/event-stream",
+            },
+        )
+        assert ok.status_code == 200
+        assert "Direct-direct-pat-999" in ok.text
+
+        rejected = client.post(
+            "/orgs/org-gamma/mcp",
+            json=payload,
+            headers={
+                "Authorization": f"Bearer {_entra_token(private_key, audience='https://graph.microsoft.com')}",
+                "Accept": "application/json, text/event-stream",
+            },
+        )
+        assert rejected.status_code == 401
 
 
 # ---------------------------------------------------------------------------

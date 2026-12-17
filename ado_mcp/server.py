@@ -59,6 +59,7 @@ from ado_mcp.ado_client import (
     validate_fields,
 )
 from ado_mcp.auth import MultiTenantMCPMiddleware, parse_auth_tokens
+from ado_mcp.entra import EntraTokenVerifier, parse_entra_tenants
 from ado_mcp.context import resolve_timezone, resolve_today
 from ado_mcp.rebalancer import commit_update_set, preview_rebalance
 
@@ -1859,6 +1860,9 @@ def create_http_app(
     allow_unauthenticated: bool = False,
     allowed_hosts: Optional[List[str]] = None,
     allowed_origins: Optional[List[str]] = None,
+    entra_mode: Optional[bool] = None,
+    entra_tenants: Optional[Sequence[str]] = None,
+    entra_verifier: Optional[EntraTokenVerifier] = None,
 ) -> ASGIApp:
     """
     Builds the Streamable HTTP ASGI app with DNS-rebinding protection, multi-tenant `/orgs/<org>/mcp`
@@ -1885,11 +1889,23 @@ def create_http_app(
     else:
         enforce_server_token = _parse_bool_env("MCP_REQUIRE_SERVER_TOKEN", True) and not allow_no_auth
 
-    if enforce_server_token and not tokens:
+    if entra_verifier is None:
+        if entra_mode is None:
+            entra_mode = os.environ.get("ADO_TOKEN_MODE", "").strip().lower() == "entra"
+        if entra_mode:
+            if entra_tenants is None:
+                entra_tenants = _parse_csv_env("ADO_ENTRA_TENANTS", [])
+            try:
+                entra_verifier = EntraTokenVerifier(parse_entra_tenants(entra_tenants))
+            except ValueError as exc:
+                raise RuntimeError(str(exc)) from exc
+
+    if enforce_server_token and not tokens and entra_verifier is None:
         raise RuntimeError(
             "MCP_AUTH_TOKENS (or MCP_AUTH_TOKEN) must be set when running HTTP transport "
             "(or explicitly set MCP_REQUIRE_SERVER_TOKEN=false for PAT-only multi-tenant mode, "
-            "or MCP_ALLOW_UNAUTHENTICATED=true for local-only testing)."
+            "or MCP_ALLOW_UNAUTHENTICATED=true for local-only testing, "
+            "or ADO_TOKEN_MODE=entra with ADO_ENTRA_TENANTS for Gemini)."
         )
 
     hosts = allowed_hosts if allowed_hosts is not None else _parse_csv_env(
@@ -1918,6 +1934,7 @@ def create_http_app(
         mcp_path=mcp_path,
         require_server_token=enforce_server_token,
         allow_unauthenticated=allow_no_auth,
+        entra_verifier=entra_verifier,
     )
 
     return app

@@ -14,7 +14,13 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from ado_mcp.context import resolve_ado_config, resolve_assigned_to, resolve_timezone, resolve_today
+from ado_mcp.context import (
+    get_request_context,
+    resolve_ado_config,
+    resolve_assigned_to,
+    resolve_timezone,
+    resolve_today,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -123,10 +129,21 @@ def get_ado_config() -> tuple[str, str]:
 
 
 def auth_headers(content_type: str = "application/json") -> Dict[str, str]:
-    _, pat = get_ado_config()
-    token = base64.b64encode(f":{pat}".encode("utf-8")).decode("utf-8")
+    """
+    Authorization for Azure DevOps.
+
+    PAT credentials use Basic auth with an empty username. Entra access tokens are
+    forwarded unchanged as Bearer; they are not base64-encoded as a PAT.
+    """
+    _, secret = get_ado_config()
+    ctx = get_request_context()
+    if ctx and ctx.credential_scheme == "bearer":
+        authorization = f"Bearer {secret}"
+    else:
+        token = base64.b64encode(f":{secret}".encode("utf-8")).decode("utf-8")
+        authorization = f"Basic {token}"
     return {
-        "Authorization": f"Basic {token}",
+        "Authorization": authorization,
         "Content-Type": content_type,
         "Accept": "application/json",
     }
