@@ -8,11 +8,14 @@ import re
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Optional
+from typing import Literal, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 # Azure DevOps organization names: alphanumeric start, up to 128 chars of [A-Za-z0-9._-], no ".."
 ORG_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+CredentialScheme = Literal["pat", "bearer"]
 
 
 @dataclass(frozen=True)
@@ -23,6 +26,10 @@ class RequestADOContext:
     pat: Optional[str] = None
     default_assigned_to: Optional[str] = None
     timezone: Optional[str] = None
+    credential_scheme: CredentialScheme = "pat"
+    # Stable Entra identity (tenant id + object id). Set only for bearer credentials
+    # so staged plans survive access-token refresh. Never the raw token.
+    tenant_key: Optional[str] = None
 
 
 _REQUEST_ADO_CONTEXT: ContextVar[Optional[RequestADOContext]] = ContextVar(
@@ -122,15 +129,22 @@ def resolve_ado_config() -> tuple[str, str]:
     raw_org = (ctx.org if ctx and ctx.org else "") or os.environ.get("ADO_ORG", "").strip()
     pat = (ctx.pat if ctx and ctx.pat else "") or os.environ.get("ADO_PAT", "").strip()
 
+    bearer = bool(ctx and ctx.credential_scheme == "bearer")
     missing: list[str] = []
     if not raw_org:
-        missing.append(
-            "Azure DevOps organization (pass via URL /orgs/<org>/mcp, X-ADO-Org header, or ADO_ORG env var)"
-        )
+        if bearer:
+            missing.append("Azure DevOps organization (pass via URL /orgs/<org>/mcp)")
+        else:
+            missing.append(
+                "Azure DevOps organization (pass via URL /orgs/<org>/mcp, X-ADO-Org header, or ADO_ORG env var)"
+            )
     if not pat:
-        missing.append(
-            "Azure DevOps PAT (pass via X-API-Key or X-ADO-PAT header, or ADO_PAT env var)"
-        )
+        if bearer:
+            missing.append("Azure DevOps access token (Authorization: Bearer)")
+        else:
+            missing.append(
+                "Azure DevOps PAT (pass via X-API-Key or X-ADO-PAT header, or ADO_PAT env var)"
+            )
     if missing:
         raise ValueError("Missing required Azure DevOps credentials: " + "; ".join(missing) + ".")
 
@@ -158,3 +172,21 @@ def compute_tenant_fingerprint(org: str, pat: str) -> str:
     """Computes a non-reversible SHA-256 tenant scope key without storing the PAT."""
     payload = f"{org.strip().lower()}\0{pat}".encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
+
+
+def resolve_tenant_fingerprint() -> str:
+    """
+    Tenant scope key for staged plans.
+
+    PAT callers keep the org+PAT fingerprint. Bearer callers use the verified Entra
+    tenant and object id so a refreshed access token still matches the staged plan.
+    The raw bearer token is never part of the key.
+    """
+    org, secret = resolve_ado_config()
+    ctx = _REQUEST_ADO_CONTEXT.get()
+    if ctx and ctx.credential_scheme == "bearer":
+        if not ctx.tenant_key:
+            raise ValueError("Missing Entra tenant identity for bearer credential.")
+        payload = f"{org.strip().lower()}\0bearer\0{ctx.tenant_key}".encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+    return compute_tenant_fingerprint(org, secret)

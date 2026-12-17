@@ -25,7 +25,6 @@ from ado_mcp.ado_client import (
     current_or_previous_sunday,
     ensure_iteration_exists,
     fetch_project_items,
-    get_ado_config,
     get_iteration_nodes,
     is_closed_state,
     is_completed_work_state,
@@ -34,7 +33,7 @@ from ado_mcp.ado_client import (
     parse_ado_date,
     patch_work_item,
 )
-from ado_mcp.context import compute_tenant_fingerprint, resolve_assigned_to, resolve_today
+from ado_mcp.context import resolve_assigned_to, resolve_tenant_fingerprint, resolve_today
 
 logger = logging.getLogger(__name__)
 
@@ -461,8 +460,7 @@ def preview_rebalance(
     """
     store = plan_store or STAGED_PLANS
     ref_today = today or resolve_today(timezone)
-    org, pat = get_ado_config()
-    tenant_key = compute_tenant_fingerprint(org, pat)
+    tenant_key = resolve_tenant_fingerprint()
 
     if not weekly_caps:
         return "ERROR: weekly_caps must include at least one project."
@@ -1034,8 +1032,7 @@ def commit_update_set(
     so partial failures retain the plan and can be safely retried without duplicating creates.
     """
     store = plan_store or STAGED_PLANS
-    org, pat = get_ado_config()
-    tenant_key = compute_tenant_fingerprint(org, pat)
+    tenant_key = resolve_tenant_fingerprint()
     plan = store.get(plan_id, tenant_key=tenant_key)
     if not plan:
         return f"ERROR: Staged plan '{plan_id}' not found (or expired). Run ado_preview_rebalance first."

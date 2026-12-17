@@ -70,6 +70,38 @@ claude mcp add --transport http ado-organizer https://mcp.example.com/orgs/<your
 
 *(You can also target `https://mcp.example.com/mcp` and pass `--header "X-ADO-Org: <your-ado-org>"` instead of putting the org in the URL.)*
 
+### Connecting from Gemini
+
+Gemini custom MCP connectors have no field for extra headers. They run an OAuth authorization-code login and then call this server with `Authorization: Bearer <access_token>`. Azure DevOps accepts that token only when Microsoft Entra issued it for the Azure DevOps resource. This is additive: Claude's invite token and `X-API-Key` PAT are unchanged on the same server.
+
+The directory behind the Azure DevOps org has to be a work or school tenant. Personal Microsoft accounts cannot use this path. In the org, open Organization settings → Microsoft Entra ID and copy the Directory (tenant) ID. Register an app in that tenant at [entra.microsoft.com](https://entra.microsoft.com) → App registrations → New registration:
+
+* Name: `ado-mcp Gemini`
+* Supported account types: Accounts in this organizational directory only
+* Redirect URI: Web, `https://vertexaisearch.cloud.google.com/oauth-redirect`
+
+Create a client secret and copy the value once. Under API permissions → Microsoft APIs → Azure DevOps → Delegated, add `vso.work_write` and `vso.project_write`. Do not add the app as an Azure DevOps service principal. The signed-in user must already be a member of the org.
+
+On the server:
+
+```bash
+export ADO_TOKEN_MODE=entra
+export ADO_ENTRA_TENANTS="<directory-tenant-id>"
+```
+
+Keep `MCP_AUTH_TOKENS` set if Claude callers are still using invite tokens. `ADO_ENTRA_TENANTS` is the allowlist of tenant IDs whose Azure DevOps tokens may be forwarded. The server checks the token signature, expiry, issuer, and audience against that tenant's signing keys. It does not store the token.
+
+In the Gemini connector:
+
+* MCP Server URL: `https://mcp.example.com/orgs/<your-ado-org>/mcp`
+* Authorization URL: `https://login.microsoftonline.com/<tenant-id>/oauth2/v2.0/authorize`
+* Token URL: `https://login.microsoftonline.com/<tenant-id>/oauth2/v2.0/token`
+* Client ID and client secret from the Entra app
+* Scopes: `499b84ac-1321-427f-aa17-267ca6975798/vso.work_write 499b84ac-1321-427f-aa17-267ca6975798/vso.project_write offline_access`
+* Leave "Use HTTP Basic Authentication" off. Entra expects the client secret in the token-request body.
+
+`offline_access` is what makes Entra return the refresh token Gemini stores. Assignee and timezone are tool arguments (or `ADO_TIMEZONE`), because Gemini cannot send `X-ADO-Assigned-To` or `X-ADO-Timezone`. The organization comes from the URL, not from `X-ADO-Org`.
+
 ---
 
 ## Hosting & Local Setup
@@ -121,6 +153,7 @@ ADO_ORG=<your-ado-org> ADO_PAT=<your-ado-pat> python ado-mcp.py
 * **Zero credential persistence:** Caller PATs live strictly in memory inside a Python `ContextVar` for the duration of a single HTTP request and are reset in a `finally` block.
 * **Tenant-scoped staged plans:** `ado_preview_rebalance` generates 128-bit `plan_id` tokens bound to a non-reversible SHA-256 fingerprint of `(org, pat)`. Raw PATs are never written to disk, and `staged_plans.json` is written with `0600` permissions (or set `ADO_STAGED_PLANS_PATH=""` for memory-only storage).
 * **SSRF & query-string protection:** Organization names are validated against a strict allowlist (`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`, rejecting `..`), DNS-rebinding `Host`/`Origin` validation is enabled by default, and secrets in URL query strings are rejected with HTTP `400`.
+* **Entra tokens (optional):** With `ADO_TOKEN_MODE=entra`, a bearer JWT that is not an invite token is verified against the allowlisted tenant's JWKS and forwarded to Azure DevOps as `Authorization: Bearer`. Invite-token callers still send their PAT as Basic auth. The access token is not written to disk. Staged rebalance plans for Entra callers are scoped to the tenant id and object id, so a refreshed token still matches.
 
 ## Running Tests
 
